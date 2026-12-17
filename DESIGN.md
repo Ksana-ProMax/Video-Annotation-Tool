@@ -1,0 +1,176 @@
+# Video Annotator — 设计文档
+
+跨平台（Windows x64 / Linux x64）Rust GUI 视频标注工具。纯 Rust GUI（egui/eframe）+ 外部 ffmpeg 解码，画面无音频。
+
+## 0. 决策记录
+
+| 项 | 决策 |
+|---|---|
+| GUI 框架 | eframe + egui（纯 Rust，无系统 GUI 依赖，跨平台一致） |
+| 解码 | 附带最新版 ffmpeg/ffprobe，spawn 子进程 + rawvideo 管道 |
+| 音频 | 不支持（仅画面） |
+| 帧率归一 | ffmpeg `fps=30` 滤镜，帧序号 → 时间 = idx/30 |
+| 显示档位 | 默认 480p（短边 480px），可选 360/480/720/1080/全尺寸 |
+| 标注文件 | 与视频同目录，`<视频名>.txt`，UTF-8 无 BOM |
+| 时间单位 | 秒（浮点，3 位小数） |
+| 打包 | `video-annotator(.exe)` + `ffmpeg/` 目录（ffmpeg、ffprobe）+ `fonts/`（中文字体） |
+| 打开视频 | 载入后**暂停在首帧**（不自动播放），用户自行点播放 |
+| 字体 | 随包 Noto Sans SC（egui 默认字体无中文字形，缺失会显示方块） |
+| 日志 | 控制台 + `<配置目录>/logs/annotator.log`，启动时按 1MB 轮转，保留 3 份 |
+
+## 1. 目录结构
+
+```
+Cargo.toml
+DESIGN.md
+src/
+  main.rs        入口：解析 ffmpeg、载入设置、启动 eframe
+  settings.rs    设置模型 + 用户配置目录读写
+  ffmpeg.rs      ffmpeg 路径解析、ffprobe 元信息、解码进程封装
+  player.rs      播放引擎：时钟、帧通道、seek / 播放 / 暂停 / 倍速
+  annotation.rs  标注数据模型 + 序列化（.txt 文本格式）
+  timeline.rs    时间轴控件：标尺、播放头、车道、交互
+  app.rs         eframe App：菜单栏、布局、控制条、设置窗口、事件分发
+assets/ffmpeg/
+  windows-x64/{ffmpeg.exe,ffprobe.exe}
+  linux-x64/{ffmpeg,ffprobe}
+```
+
+## 2. 设置（settings.rs）
+
+配置目录：
+- Windows：`%APPDATA%\VideoAnnotator\settings.json`
+- Linux：`$XDG_CONFIG_HOME/VideoAnnotator/settings.json`，未设置则 `~/.config/VideoAnnotator/settings.json`
+
+```json
+{ "display_preset": "480p", "ffmpeg_path": "" }
+```
+- `display_preset`：`360p` | `480p` | `720p` | `1080p` | `full`
+- `ffmpeg_path`：为空表示用附带/系统 ffmpeg；非空为 ffmpeg 可执行文件绝对路径（ffprobe 取同目录同名文件）
+- 写入：原子写（先写 `.tmp` 再 rename），失败只 log 不 panic
+
+## 3. ffmpeg 集成（ffmpeg.rs）
+
+路径解析顺序：
+1. `settings.ffmpeg_path`（非空且存在）
+2. `<exe_dir>/ffmpeg/ffmpeg[.exe]`（发布包附带）
+3. 环境变量 `VIDEO_ANNOTATOR_FFMPEG`
+4. PATH 中的 `ffmpeg`
+
+`ffprobe` 规则：与 ffmpeg 同目录的 `ffprobe[.exe]`；否则退回 PATH。
+
+探针：
+```
+ffprobe -v error -print_format json -show_format -show_streams <file>
+```
+取 `format.duration`、`streams[video].width/height/r_frame_rate/avg_frame_rate`。
+
+解码会话（每条播放会话一个进程）：
+```
+ffmpeg -hide_banner -loglevel error -ss <seek> -i <file> \
+       -an -sn -dn -vf "scale=<W>:<H>,fps=30" -pix_fmt rgb24 -f rawvideo -
+```
+- `W/H`：目标显示档位换算后的偶数尺寸；`full` 用源尺寸（取偶）
+- 竖屏（w<h）时按宽度缩放：`W=H, H=-2` 的语义在 Rust 侧算好再传入
+- stdout 用 `std::process::ChildStdout` 读取；stderr 单独线程收集用于日志
+
+## 4. 播放引擎（player.rs）
+
+- 读取线程：每次读 `W*H*3` 字节 → 一帧 RGB24 → `sync_channel(capacity=4)` 发送
+- 帧缓冲满时 ffmpeg 写阻塞 → 暂停时天然不丢帧
+- 状态：`position: f64`（秒）、`playing: bool`、`speed: f64`（1.0 / 2.0）、`duration: f64`
+- 播放推进：`position += dt * speed`；消费帧节奏 = 30 * speed 帧/秒（挂钟驱动）
+- 暂停：停止消费帧（不杀进程），`position` 冻结
+- Seek：杀掉旧进程 → 清空通道 → 以 `-ss position` 重启会话 → 重置挂钟
+  - 拖动播放头时由时间轴做 **120ms 节流**，松开时补一次精确 seek，避免每个鼠标移动事件都重启 ffmpeg
+- Seek 后刷新画面：seek 会重建解码会话，但暂停状态下 `tick()` 不推进，因此 seek 完成后置 `frame_pending`，
+  由主循环用 `poll_frame()`（非阻塞 `try_recv`）取回新位置的一帧并刷新纹理，取到前持续请求重绘
+- 播放结束（EOF）：`position = duration`，`playing = false`
+- 纹理：RGB24 → `egui::ColorImage::from_rgb` → `TextureHandle::set`
+- 首帧：`preroll()` 取一帧用于打开后立刻显示，不推进播放位置
+
+## 5. 标注模型（annotation.rs）
+
+```rust
+struct Interval { start: f64, end: f64 }        // end >= start
+struct Lane { name: String, color: Color, intervals: Vec<Interval> }
+struct Annotation { lanes: Vec<Lane> }
+```
+规则：
+- 新建车道默认名 `标注N`（N = 序号+1），可改名（去重名，空名回退默认名）
+- 同一车道区间不重叠：创建/拖边时按起点排序，钳制到相邻区间边界
+- 区间长度下限 0（起点=终点允许），但拖边不得越过另一端
+- 拖动终点到起点之前 → `end = start`
+
+序列化（严格对齐需求格式）：
+```
+<视频名>，标注1：[[12.345, 20.100], [30.000, 45.500]]，标注2：[[0.000, 5.000]]
+```
+- 区间内 start/end 用全角 `，` 分隔；区间之间用 `, `（半角逗号+空格）；车道之间用全角 `，`
+- 数值格式 `{:.3}`
+- 空车道输出 `标注2：[]`
+- 文件名 `<视频 stem>.txt`，与视频同目录
+
+## 6. 时间轴控件（timeline.rs）
+
+自绘区域（egui painter），高度自适应：
+- **标尺行**（约 28px）：刻度 + `HH:MM:SS` 标签；标签间隔按宽度自适应（1/2/5/10/30/60s）
+- **播放头**：标尺上方可拖动的三角指针；拖动 → seek；播放中拖动 → 先暂停再定位
+- **车道行**（每行约 30px）：左侧车道名（双击改名）、区间块（不同车道不同颜色）
+- **交互**：
+  - 空白处按下拖动 → 创建新区间（终点在起点之前则 end=start）
+  - 点击区间 → 选中（高亮描边）
+  - 鼠标位于区间左右边缘 ±4px → 变为缩放光标，拖动调整该端（不越过相邻区间与另一端）
+  - `Delete` 键 → 删除选中区间
+  - 底部 `+` 按钮 → 新增车道
+- 时间→x 映射：整段时长按当前宽度线性铺满（首版不做缩放/滚动）
+
+### 6.1 高度上限与纵向滚动
+
+- 下方时间轴区域总高度上限 `MAX_TIMELINE_H = 300px`（含标尺与按钮行），增加车道不再撑高窗口
+- 车道内容超出可视高度时：车道区内部纵向滚动，并绘制纵向 scrollbar（宽 10px，含滑块）
+  - 标尺行与 `+` 按钮行固定不动，只有车道行随滚动偏移平移（车道名列同步平移）
+  - 支持鼠标滚轮、拖动滑块、点击滑块外轨道按比例跳转
+- 新增车道后自动滚动到底部，保证新车道可见
+
+### 6.2 拖动过程的实时反馈
+
+- 空白处按下拖动时绘制预览块：车道色半透明填充 + 白色描边
+- 预览块左上角实时显示区间读数 `起点s → 终点s`
+- 拖动区间端点时，同样在该车道行显示当前起止时间
+
+### 6.3 左列布局（车道名与新增按钮）
+
+- 车道名列固定在时间轴左侧 `NAME_COL_W = 92px` 内，名字左对齐显示，长名字截断，不越界到轨道区
+- 新增车道 `+` 按钮固定在左下角按钮行（车道名列下方），不随车道滚动
+- 绘制顺序：先画轨道区（不透明底纹、区间块、播放头），再画左列的车道名与按钮，避免底纹盖住文字与按钮
+
+## 7. 主界面（app.rs）
+
+- **菜单栏**：`文件` 菜单 → 打开文件 / 保存注释 / 退出 / 设置
+- **布局**（垂直）：
+  1. 视频显示区（按显示档位解码，等比缩放居中，黑底）
+  2. 控制条：`⏵/⏸` 切换、`2x` 倍速切换、当前时间 / 总时长
+  3. 时间轴区（标尺 + 车道）
+- **打开文件**：内置文件选择器（egui-file-picker，纯 Rust，无 GTK 依赖）
+  - 窗口宽度受限：`min_width 400` / `default_width 560` / `max_width 1000`
+  - 路径输入框使用**固定宽度**（220px）：用无限宽度会让输入框吃光整行可用宽度，
+    使内容最小宽度超过窗口宽度，窗口无法缩小
+  - 文件列表自绘行背景：选中项用选中色填充 + 描边，悬停项用悬停色（`Label::selectable` 只支持文本选择，不绘制高亮）
+- **保存标注**：`保存` / `另存为`（默认 `<视频名>.txt`）
+- **设置窗口**：显示档位下拉、ffmpeg 路径输入；确定后若已打开视频则按新档位重新解码
+- 快捷键：`Space` 播放/暂停、`Delete` 删除选中区间、`Ctrl+O` 打开、`Ctrl+S` 保存
+
+## 8. 日志
+
+`log` + `env_logger`：ffmpeg 启动/退出、解码帧数、seek、设置读写、标注保存全部打日志；
+文件日志写入配置目录 `logs/annotator.log`（滚动 1MB×3）。
+
+## 9. 构建与发布
+
+| 平台 | 工具链 | 产物 |
+|---|---|---|
+| Windows x64 | VS 2022 Build Tools (MSVC) + `x86_64-pc-windows-msvc` | `release/video-annotator.exe` + `release/ffmpeg/*.exe` |
+| Linux x64 | WSL Ubuntu 24.04 + `x86_64-unknown-linux-gnu` | `release-linux/video-annotator` + `release-linux/ffmpeg/*` |
+
+附带 ffmpeg 来源：Windows 用 gyan.dev release-essentials，Linux 用 johnvansickle 静态 amd64。

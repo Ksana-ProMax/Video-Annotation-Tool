@@ -1,0 +1,19 @@
+# Rust 构建产物
+/target/
+
+# 打包输出（由 scripts/build-windows.ps1、scripts/build-linux.sh 生成）
+/dist/
+
+# 随包 ffmpeg / ffprobe 二进制（上游 BtbN 每日构建版，约 1.2GB）
+# 不进版本库：发布前需自行放入 assets/ffmpeg/{windows-x64,linux-x64}
+/assets/ffmpeg/
+
+# 源码打包副本（内容与本仓库一致）
+/video-annotator-source.zip
+
+# 编辑器与系统文件
+.idea/
+.vscode/
+*.swp
+Thumbs.db
+desktop.ini

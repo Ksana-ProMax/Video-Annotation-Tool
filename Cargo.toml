@@ -1,0 +1,31 @@
+[package]
+name = "video-annotator"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+description = "跨平台视频标注工具（egui/eframe 界面 + ffmpeg 子进程解码）"
+license = "MIT"
+
+[lib]
+name = "video_annotator"
+path = "src/lib.rs"
+
+# 二进制目标由 src/main.rs 自动推断，包名 video-annotator 即产物名；
+# 预留 [[bin]] 段会导致 main.rs 未创建时 cargo 直接报错，故此处不写。
+
+[dependencies]
+# GUI：eframe 0.37（2026-10 发布，成熟稳定，要求 rustc ≥ 1.95）内部依赖 egui 0.37，二者严格对齐
+eframe = "0.37"
+egui = "0.37"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+log = "0.4"
+env_logger = "0.11"
+anyhow = "1"
+thiserror = "2"
+# 用户配置目录定位：Windows→%APPDATA%，Linux→$XDG_CONFIG_HOME 或 ~/.config
+dirs = "5"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
