@@ -9,7 +9,7 @@ use egui::{
     Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, Vec2, ViewportCommand,
 };
 
-use crate::annotation::Annotation;
+use crate::annotation::{min_interval_len, Annotation, Interval};
 use crate::ffmpeg;
 use crate::player::{Player, RgbFrame};
 use crate::settings::{DisplayPreset, Settings};
@@ -25,6 +25,13 @@ const CONTROL_BAR_H: f32 = 34.0;
 
 /// 路径输入框的固定宽度（px）；过大会把窗口撑宽且无法缩小。
 const PATH_INPUT_W: f32 = 220.0;
+
+/// 控制条按钮的固定宽高（px）；固定尺寸避免把窗口内容撑破。
+const CONTROL_BTN_W: f32 = 48.0;
+/// 控制条按钮的固定高度（px）。
+const CONTROL_BTN_H: f32 = 24.0;
+/// 控制条中播放/暂停按钮的固定宽度（px）。
+const PLAY_BTN_W: f32 = 56.0;
 
 /// 等待新画面的超时（秒），超时放弃等待，避免空转重绘。
 const FRAME_WAIT_TIMEOUT: f64 = 5.0;
@@ -79,6 +86,8 @@ impl VideoAnnotatorApp {
             preset: settings.display_preset,
             ffmpeg_path: settings.ffmpeg_path.clone(),
         };
+        // 标注区域不再可拖动上边缘：高度只由内容决定，避免视频区出现挪动黑块。
+        log::info!("标注区域固定为内容高度（不可拖动上边缘），视频区域不再被整体挪动");
         Self {
             settings,
             player: Player::new(),
@@ -111,7 +120,7 @@ impl VideoAnnotatorApp {
         self.video_path.as_deref()
     }
 
-    /// 打开视频：载入解码会话并重置标注（停在第一帧，不自动播放）。
+    /// 打开视频：载入解码会话，并读取同目录已有的标注文件。
     fn open_video(&mut self, ctx: &Context, path: PathBuf) {
         let Some(ffmpeg) = self.ffmpeg.clone() else {
             self.error = Some("未找到 ffmpeg 可执行文件，请在 设置 中指定路径".to_string());
@@ -134,11 +143,16 @@ impl VideoAnnotatorApp {
                     meta.duration
                 );
                 self.video_path = Some(path);
-                self.annotation = Annotation::new();
                 self.texture = None;
-                self.dirty = false;
                 self.error = None;
-                self.status = format!("已打开 {}", file_name_of(self.video_path.as_deref()));
+                // 载入同目录的已有标注（.yaml 优先，其次旧版 .txt）。
+                let current = self.video_path.clone().unwrap();
+                let note = self.load_annotation_for(&current);
+                self.dirty = false;
+                self.status = format!(
+                    "已打开 {}{note}",
+                    file_name_of(self.video_path.as_deref())
+                );
                 // 取一帧显示首帧，保持暂停，由用户自行按播放。
                 match self.player.preroll() {
                     Some(frame) => {
@@ -164,6 +178,76 @@ impl VideoAnnotatorApp {
                 log::error!("打开视频失败 {}: {e:#}", path.display());
             }
         }
+    }
+
+    /// 载入与视频同目录的标注文件：优先 `.yaml`，其次旧版 `.txt`；返回状态补充语。
+    fn load_annotation_for(&mut self, video: &Path) -> String {
+        let yaml_path = annotation_path(video);
+        let legacy_path = legacy_annotation_path(video);
+        let mut note = String::new();
+        let mut loaded: Option<Annotation> = None;
+
+        if yaml_path.exists() {
+            match fs::read_to_string(&yaml_path) {
+                Ok(text) => match Annotation::from_yaml(&text) {
+                    Ok(ann) => {
+                        log::info!(
+                            "已载入 YAML 标注 {}（车道 {} 条）",
+                            yaml_path.display(),
+                            ann.lanes.len()
+                        );
+                        note = format!("，已载入标注 {}", file_name_of(Some(&yaml_path)));
+                        loaded = Some(ann);
+                    }
+                    Err(e) => {
+                        self.error = Some(format!("解析标注文件失败（{}）：{e}", yaml_path.display()));
+                        log::error!("解析 YAML 标注失败 {}: {e}", yaml_path.display());
+                    }
+                },
+                Err(e) => {
+                    self.error = Some(format!("读取标注文件失败（{}）：{e}", yaml_path.display()));
+                    log::error!("读取标注文件失败 {}: {e}", yaml_path.display());
+                }
+            }
+        } else if legacy_path.exists() {
+            match fs::read_to_string(&legacy_path) {
+                Ok(text) => match Annotation::from_legacy_text(&text) {
+                    Ok(ann) => {
+                        log::info!(
+                            "已载入旧版 .txt 标注 {}（车道 {} 条）",
+                            legacy_path.display(),
+                            ann.lanes.len()
+                        );
+                        note = "，已载入旧版 .txt 标注（保存后将写为 .yaml）".to_string();
+                        loaded = Some(ann);
+                    }
+                    Err(e) => {
+                        self.error = Some(format!("解析旧版标注失败（{}）：{e}", legacy_path.display()));
+                        log::error!("解析旧版 .txt 标注失败 {}: {e}", legacy_path.display());
+                    }
+                },
+                Err(e) => {
+                    self.error = Some(format!("读取标注文件失败（{}）：{e}", legacy_path.display()));
+                    log::error!("读取旧版标注文件失败 {}: {e}", legacy_path.display());
+                }
+            }
+        } else {
+            log::info!("未找到标注文件，使用空标注：{}", yaml_path.display());
+        }
+
+        self.annotation = loaded.unwrap_or_default();
+        // 旧文件里可能残留零长度/过短区间：撑到最小长度，撑不开的丢弃。
+        let min_len = min_interval_len(self.player.duration());
+        let fixed = self.annotation.sanitize(min_len);
+        if fixed > 0 {
+            log::info!("清洗过短区间 {} 个（最小长度 {:.3}s）", fixed, min_len);
+            note.push_str(&format!("，已修正 {fixed} 个过短区间"));
+        }
+        // 旧的下标与节点记号已失效，必须清掉，否则会指向别的区间。
+        self.timeline.clear_selection();
+        self.timeline.clear_nodes();
+        self.dirty = false;
+        note
     }
 
     /// 按新档位重新载入当前视频，并尽量保留播放位置。
@@ -208,7 +292,7 @@ impl VideoAnnotatorApp {
         }
     }
 
-    /// 写出标注文本（UTF-8 无 BOM）。
+    /// 原子写出标注 YAML（UTF-8 无 BOM）：先写 `.tmp`，成功后 rename 覆盖目标。
     fn write_annotation(&mut self, target: &Path) {
         let stem = self
             .video_path
@@ -216,18 +300,28 @@ impl VideoAnnotatorApp {
             .and_then(|p| p.file_stem())
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_default();
-        let text = self.annotation.to_text(&stem);
-        match fs::write(target, text.as_bytes()) {
-            Ok(()) => {
-                self.dirty = false;
-                self.status = format!("标注已保存到 {}", target.display());
-                log::info!("标注已保存到 {}", target.display());
-            }
-            Err(e) => {
-                self.error = Some(format!("保存失败：{e}"));
-                log::error!("保存标注失败 {}: {e}", target.display());
-            }
+        let text = self.annotation.to_yaml(&stem);
+        let tmp = temp_path_for(target);
+        if let Err(e) = fs::write(&tmp, text.as_bytes()) {
+            let _ = fs::remove_file(&tmp);
+            self.error = Some(format!("保存失败：{e}"));
+            log::error!("写入标注临时文件失败 {}: {e}", tmp.display());
+            return;
         }
+        if let Err(e) = fs::rename(&tmp, target) {
+            // 覆盖失败时清掉临时文件，避免留下半份标注。
+            let _ = fs::remove_file(&tmp);
+            self.error = Some(format!("保存失败：{e}"));
+            log::error!("覆盖标注文件失败 {}: {e}", target.display());
+            return;
+        }
+        self.dirty = false;
+        self.status = format!("标注已保存到 {}", target.display());
+        log::info!(
+            "标注已保存到 {}（YAML，车道 {} 条）",
+            target.display(),
+            self.annotation.lanes.len()
+        );
     }
 
     /// 应用设置窗口的改动：落盘、必要时按新档位重载视频。
@@ -300,6 +394,76 @@ impl VideoAnnotatorApp {
             && self.video_path.is_some()
         {
             self.player.toggle_play();
+        }
+        // N：在当前播放位置添加节点记号。
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::N)) {
+            self.add_node_mark();
+        }
+        // B：在当前播放位置拆分选中的时间区域。
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::B)) {
+            self.split_selected_interval();
+        }
+    }
+
+    /// 在当前播放位置添加节点记号（仅作视觉标记）。
+    fn add_node_mark(&mut self) {
+        if self.video_path.is_none() {
+            self.status = "尚未打开视频，无法添加节点".to_string();
+            log::warn!("未打开视频，添加节点被忽略");
+            return;
+        }
+        let position = self.player.position();
+        self.timeline.add_node(position);
+        self.status = format!("已在 {:.3}s 添加节点记号", position);
+        log::info!(
+            "已在 {:.3}s 添加节点记号（当前共 {} 个）",
+            position,
+            self.timeline.nodes().len()
+        );
+    }
+
+    /// 按当前播放位置拆分选中的时间区域。
+    fn split_selected_interval(&mut self) {
+        let Some((lane, index)) = self.timeline.selected() else {
+            self.status = "未选中时间区域".to_string();
+            log::warn!("拆分被忽略：未选中时间区域");
+            return;
+        };
+        let position = self.player.position();
+        let Some(interval) = self
+            .annotation
+            .lanes
+            .get(lane)
+            .and_then(|l| l.intervals.get(index))
+            .copied()
+        else {
+            self.status = "选中的时间区域已不存在".to_string();
+            log::warn!("拆分被忽略：车道 #{} 区间 #{} 不存在", lane, index);
+            return;
+        };
+        if !pointer_inside(interval, position) {
+            self.status = "播放指针不在选中区间内".to_string();
+            log::warn!(
+                "拆分被忽略：播放指针 {:.3}s 不在 [{:.3}, {:.3}] 内",
+                position,
+                interval.start,
+                interval.end
+            );
+            return;
+        }
+        let min_len = min_interval_len(self.player.duration());
+        if self.annotation.split_interval(lane, index, position, min_len) {
+            self.dirty = true;
+            self.status = format!("已在 {:.3}s 拆分选中区间", position);
+            // 拆分后第一段仍占原下标，选中项继续指向它。
+            log::info!(
+                "已拆分车道 #{} 区间 #{}，选中项仍指向第一段",
+                lane,
+                index
+            );
+        } else {
+            self.status = "拆分失败：区间过短或位置不合适".to_string();
+            log::warn!("拆分失败：车道 #{} 区间 #{} 在 {:.3}s", lane, index, position);
         }
     }
 
@@ -405,8 +569,13 @@ impl VideoAnnotatorApp {
         });
     }
 
-    /// 绘制视频显示区（黑底、等比缩放居中）。
+    /// 绘制视频显示区（黑底、等比缩放居中），并处理拖放打开。
     fn video_panel(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        // 拖入文件：走与「文件 → 打开文件」相同的打开逻辑。
+        self.handle_dropped_files(&ctx);
+        let dragging = !ctx.input(|i| i.raw.hovered_files.is_empty());
+
         let height = (ui.available_height() - CONTROL_BAR_H).max(80.0);
         let (response, painter) =
             ui.allocate_painter(Vec2::new(ui.available_width(), height), Sense::hover());
@@ -458,22 +627,99 @@ impl VideoAnnotatorApp {
                 Color32::WHITE,
             );
         }
+
+        // 拖拽悬停时给出提示，让用户知道松手即可打开。
+        if dragging {
+            painter.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                "松开以打开该视频",
+                FontId::proportional(18.0),
+                Color32::from_rgb(255, 200, 80),
+            );
+        }
     }
 
-    /// 绘制控制条：播放/暂停、倍速、时间显示。
+    /// 处理拖放到窗口的文件：只接受视频文件，其余给出提示。
+    fn handle_dropped_files(&mut self, ctx: &Context) {
+        let dropped: Vec<PathBuf> = ctx
+            .input(|i| i.raw.dropped_files.clone())
+            .iter()
+            .map(|file| file.path().to_path_buf())
+            .collect();
+        if dropped.is_empty() {
+            return;
+        }
+        let mut notice: Option<String> = None;
+        for path in dropped {
+            // 只拿到文件名（无目录）时无法定位本地文件。
+            if !path.is_absolute() {
+                notice = Some("无法获取文件路径，请使用 文件 → 打开文件".to_string());
+                log::warn!("拖放文件只有文件名（{}），无法获取完整路径", path.display());
+                continue;
+            }
+            if !is_video_file(&path) {
+                notice = Some("只支持拖入视频文件".to_string());
+                log::warn!("忽略非视频拖放文件：{}", path.display());
+                continue;
+            }
+            log::info!("拖放打开视频：{}", path.display());
+            self.open_video(ctx, path);
+        }
+        if let Some(msg) = notice {
+            if self.error.is_none() {
+                self.error = Some(msg);
+            }
+        }
+    }
+
+    /// 绘制控制条：播放/暂停、倍速、节点、拆分、时间显示。
     fn control_bar(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             let playing = self.player.is_playing();
             // 随包字体不含媒体控制符号，这里只用纯中文，避免出现豆腐块。
             let label = if playing { "暂停" } else { "播放" };
-            if ui.button(label).clicked() && self.video_path.is_some() {
+            // 未载入视频时按钮置灰，避免误以为已在播放。
+            if ui
+                .add_enabled(
+                    self.video_path.is_some(),
+                    egui::Button::new(label).min_size(Vec2::new(PLAY_BTN_W, CONTROL_BTN_H)),
+                )
+                .clicked()
+            {
                 self.player.toggle_play();
             }
             let speed = self.player.speed();
             let speed_label = format!("{speed:.0}x");
-            if ui.button(speed_label).clicked() {
-                let next = if speed >= 1.5 { 1.0 } else { 2.0 };
+            if ui
+                .add_sized(
+                    [CONTROL_BTN_W, CONTROL_BTN_H],
+                    egui::Button::new(speed_label),
+                )
+                .clicked()
+            {
+                let next = next_speed(speed);
                 self.player.set_speed(next);
+                self.status = format!("倍速 {next:.0}x");
+                log::info!("倍速由 {:.0}x 切换为 {:.0}x", speed, next);
+            }
+            if ui
+                .add_sized(
+                    [CONTROL_BTN_W, CONTROL_BTN_H],
+                    egui::Button::new("节点"),
+                )
+                .clicked()
+            {
+                self.add_node_mark();
+            }
+            if ui
+                .add_sized(
+                    [CONTROL_BTN_W, CONTROL_BTN_H],
+                    egui::Button::new("拆分"),
+                )
+                .clicked()
+            {
+                self.split_selected_interval();
             }
             if !self.status.is_empty() {
                 ui.label(egui::RichText::new(&self.status).small().weak());
@@ -695,11 +941,14 @@ impl eframe::App for VideoAnnotatorApp {
         let duration = self.player.duration();
         let position = self.player.position();
         egui::Panel::bottom("timeline_panel")
-            .resizable(true)
+            // 固定高度：可拖动的上边缘会把整个标注区域往上挪（视频区出现黑块）。
+            .resizable(false)
             .show(ui, |ui| {
-                let response = self
-                    .timeline
-                    .show(ui, &mut self.annotation, duration, position);
+                // 未载入视频时禁用时间轴交互，避免无意义的 seek 与建车道。
+                let interactive = self.video_path.is_some();
+                let response =
+                    self.timeline
+                        .show(ui, &mut self.annotation, duration, position, interactive);
                 self.handle_timeline_response(response);
             });
 
@@ -857,13 +1106,58 @@ pub fn is_video_file(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// 标注文件路径：与视频同目录、同名的 `.txt`。
+/// 标注文件路径：与视频同目录、同名的 `.yaml`。
+///
+/// 扩展名是**追加到主干名**而不是替换：`2024.01.15.mp4` → `2024.01.15.yaml`。
+/// 替换会把 `2024.01.15.mp4` 与 `2024.01.20.mp4` 撞成同一个 `2024.01.yaml`，
+/// 导致两个视频互相覆盖标注。
 pub fn annotation_path(video: &Path) -> PathBuf {
+    annotation_path_with_ext(video, "yaml")
+}
+
+/// 旧版标注文件路径：与视频同目录、同名的 `.txt`（仅用于读取兼容）。
+///
+/// 旧版是"替换扩展名"的结果，所以这里必须沿用同样的规则才能找到历史文件。
+pub fn legacy_annotation_path(video: &Path) -> PathBuf {
     let stem = video
         .file_stem()
         .map(|s| s.to_os_string())
         .unwrap_or_else(|| "video".into());
     video.with_file_name(stem).with_extension("txt")
+}
+
+/// 用主干名加后缀生成标注路径（保留文件名里原有的点，避免路径碰撞）。
+fn annotation_path_with_ext(video: &Path, ext: &str) -> PathBuf {
+    let stem = video
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "video".to_string());
+    video.with_file_name(format!("{stem}.{ext}"))
+}
+
+/// 原子写临时文件路径：与目标同目录的 `<文件名>.tmp`。
+fn temp_path_for(target: &Path) -> PathBuf {
+    let name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "annotation".to_string());
+    target.with_file_name(format!("{name}.tmp"))
+}
+
+/// 下一个倍速：1x → 2x → 3x → 1x。
+pub fn next_speed(current: f64) -> f64 {
+    if current < 1.5 {
+        2.0
+    } else if current < 2.5 {
+        3.0
+    } else {
+        1.0
+    }
+}
+
+/// 播放指针是否严格位于区间内部（拆分的前置条件）。
+pub fn pointer_inside(interval: Interval, position: f64) -> bool {
+    position > interval.start && position < interval.end
 }
 
 /// 取文件名（不含路径）。
@@ -948,9 +1242,51 @@ fn font_candidates() -> Vec<PathBuf> {
 mod tests {
     use super::*;
 
+    /// 测试用临时目录，析构时自动删除，避免在仓库里留下残留文件。
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        /// 新建临时目录（已存在则先清空）。
+        fn new(case: &str) -> Self {
+            let path = std::env::temp_dir().join(format!("video_annotator_app_{case}"));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).expect("应当能创建临时目录");
+            Self(path)
+        }
+
+        /// 目录内的文件路径。
+        fn join(&self, name: &str) -> PathBuf {
+            self.0.join(name)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
     /// 构造一个用于界面测试的应用实例。
     fn test_app() -> VideoAnnotatorApp {
         VideoAnnotatorApp::new(Settings::default(), None)
+    }
+
+    /// 构造带一条车道、两个区间的标注文档。
+    fn sample_annotation() -> Annotation {
+        let mut ann = Annotation::new();
+        ann.add_lane();
+        ann.add_lane();
+        ann.lanes[0].intervals = vec![
+            Interval {
+                start: 12.345,
+                end: 20.1,
+            },
+            Interval {
+                start: 30.0,
+                end: 45.5,
+            },
+        ];
+        ann
     }
 
     /// 在给定屏幕尺寸下绘制文件浏览内容，返回内容最小尺寸、绘制形状与选中色。
@@ -1036,11 +1372,207 @@ mod tests {
     fn annotation_path_replaces_extension() {
         assert_eq!(
             annotation_path(Path::new("D:\\videos\\clip.mp4")),
-            PathBuf::from("D:\\videos\\clip.txt")
+            PathBuf::from("D:\\videos\\clip.yaml")
         );
         assert_eq!(
             annotation_path(Path::new("/tmp/clip.mkv")),
+            PathBuf::from("/tmp/clip.yaml")
+        );
+    }
+
+    #[test]
+    fn annotation_path_keeps_dotted_video_names_distinct() {
+        // 旧写法会把它俩撞成同一个 2024.01.yaml，互相覆盖标注。
+        let a = annotation_path(Path::new("D:\\videos\\2024.01.15.mp4"));
+        let b = annotation_path(Path::new("D:\\videos\\2024.01.20.mp4"));
+        assert_ne!(a, b, "带点视频名必须生成不同的标注路径");
+        assert_eq!(a, PathBuf::from("D:\\videos\\2024.01.15.yaml"));
+        assert_eq!(b, PathBuf::from("D:\\videos\\2024.01.20.yaml"));
+    }
+
+    #[test]
+    fn legacy_annotation_path_keeps_txt_extension() {
+        assert_eq!(
+            legacy_annotation_path(Path::new("D:\\videos\\clip.mp4")),
+            PathBuf::from("D:\\videos\\clip.txt")
+        );
+        assert_eq!(
+            legacy_annotation_path(Path::new("/tmp/clip.mkv")),
             PathBuf::from("/tmp/clip.txt")
+        );
+    }
+
+    #[test]
+    fn next_speed_cycles_one_two_three() {
+        assert_eq!(next_speed(1.0), 2.0);
+        assert_eq!(next_speed(2.0), 3.0);
+        assert_eq!(next_speed(3.0), 1.0);
+        // 非法值按 1x 起算。
+        assert_eq!(next_speed(0.0), 2.0);
+    }
+
+    #[test]
+    fn pointer_inside_requires_strict_interior() {
+        let iv = Interval {
+            start: 10.0,
+            end: 20.0,
+        };
+        assert!(pointer_inside(iv, 15.0));
+        // 端点不算内部。
+        assert!(!pointer_inside(iv, 10.0));
+        assert!(!pointer_inside(iv, 20.0));
+        assert!(!pointer_inside(iv, 25.0));
+    }
+
+    #[test]
+    fn annotation_is_saved_as_yaml_and_read_back() {
+        let dir = TempDir::new("yaml_roundtrip");
+        let video = dir.join("clip.mp4");
+        let mut app = test_app();
+        app.video_path = Some(video.clone());
+        app.annotation = sample_annotation();
+
+        let target = annotation_path(&video);
+        app.write_annotation(&target);
+
+        // 写出的必须是 YAML（不是旧版纯文本），且可被 YAML 解析器读回。
+        let text = fs::read_to_string(&target).expect("应当能读回标注文件");
+        assert!(text.starts_with("video: clip"), "不是 YAML 格式：{text}");
+        assert!(!text.contains('，'), "不应包含旧版全角分隔符：{text}");
+        // 原子写不应留下临时文件。
+        assert!(!temp_path_for(&target).exists(), "残留了临时文件");
+
+        let parsed = Annotation::from_yaml(&text).expect("应当能按 YAML 解析");
+        assert_eq!(parsed.lanes.len(), 2);
+        assert_eq!(parsed.lanes[0].intervals.len(), 2);
+        assert!((parsed.lanes[0].intervals[0].start - 12.345).abs() < 1e-9);
+        assert!((parsed.lanes[0].intervals[1].end - 45.5).abs() < 1e-9);
+        // 保存后不再是未保存状态。
+        assert!(!app.dirty);
+    }
+
+    #[test]
+    fn loading_video_reads_existing_yaml_annotation() {
+        let dir = TempDir::new("load_yaml");
+        let video = dir.join("clip.mp4");
+        let ann = sample_annotation();
+        fs::write(
+            annotation_path(&video),
+            ann.to_yaml("clip").as_bytes(),
+        )
+        .expect("应当能写入标注文件");
+
+        let mut app = test_app();
+        let note = app.load_annotation_for(&video);
+
+        assert_eq!(app.annotation.lanes.len(), 2);
+        assert_eq!(app.annotation.lanes[0].intervals.len(), 2);
+        assert!((app.annotation.lanes[0].intervals[0].end - 20.1).abs() < 1e-9);
+        // 载入的标注不算未保存修改。
+        assert!(!app.dirty);
+        assert!(note.contains("已载入标注"), "状态提示异常：{note}");
+    }
+
+    #[test]
+    fn loading_video_reads_legacy_txt_annotation() {
+        let dir = TempDir::new("load_legacy");
+        let video = dir.join("clip.mp4");
+        fs::write(
+            legacy_annotation_path(&video),
+            "clip，标注1：[[1.000，2.000]]".as_bytes(),
+        )
+        .expect("应当能写入旧版标注文件");
+
+        let mut app = test_app();
+        let note = app.load_annotation_for(&video);
+
+        assert_eq!(app.annotation.lanes.len(), 1);
+        assert!((app.annotation.lanes[0].intervals[0].start - 1.0).abs() < 1e-9);
+        assert!(!app.dirty);
+        assert!(
+            note.contains("已载入旧版 .txt 标注"),
+            "状态提示异常：{note}"
+        );
+    }
+
+    #[test]
+    fn loading_broken_annotation_keeps_empty_document() {
+        let dir = TempDir::new("load_broken");
+        let video = dir.join("clip.mp4");
+        fs::write(annotation_path(&video), "这不是 YAML".as_bytes()).expect("应当能写入文件");
+
+        let mut app = test_app();
+        app.load_annotation_for(&video);
+
+        assert!(app.annotation.lanes.is_empty());
+        assert!(app.error.is_some(), "解析失败应当给出错误提示");
+        assert!(!app.dirty);
+    }
+
+    #[test]
+    fn loading_without_annotation_file_yields_empty_document() {
+        let dir = TempDir::new("load_none");
+        let video = dir.join("clip.mp4");
+        let mut app = test_app();
+        let note = app.load_annotation_for(&video);
+
+        assert!(app.annotation.lanes.is_empty());
+        assert!(note.is_empty());
+        assert!(app.error.is_none());
+    }
+
+    /// 生成 1 秒测试视频；ffmpeg 不可用或生成失败时返回 false。
+    fn make_test_video(ffmpeg: &Path, video: &Path) -> bool {
+        let status = std::process::Command::new(ffmpeg)
+            .args([
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=blue:s=64x64:r=10",
+                "-t",
+                "1",
+                "-c:v",
+                "mpeg4",
+            ])
+            .arg(video)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        matches!(status, Ok(s) if s.success())
+    }
+
+    #[test]
+    fn open_video_loads_existing_annotation_file() {
+        // 端到端：生成测试视频 → 写入 .yaml 标注 → 打开视频 → 标注被载入。
+        let Some(ffmpeg) = ffmpeg::resolve_ffmpeg("") else {
+            log::warn!("未找到 ffmpeg，跳过打开视频的端到端测试");
+            return;
+        };
+        if ffmpeg::resolve_ffprobe(&ffmpeg).is_none() {
+            log::warn!("未找到 ffprobe，跳过打开视频的端到端测试");
+            return;
+        }
+        let dir = TempDir::new("open_video");
+        let video = dir.join("clip.mp4");
+        assert!(make_test_video(&ffmpeg, &video), "ffmpeg 生成测试视频失败");
+        let ann = sample_annotation();
+        fs::write(annotation_path(&video), ann.to_yaml("clip").as_bytes()).expect("应当能写入标注文件");
+
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+        app.open_video(&ctx, video.clone());
+
+        assert_eq!(app.video_path.as_deref(), Some(video.as_path()));
+        assert_eq!(app.annotation.lanes.len(), 2, "打开视频后未载入已有标注");
+        assert_eq!(app.annotation.lanes[0].intervals.len(), 2);
+        assert!((app.annotation.lanes[0].intervals[0].start - 12.345).abs() < 1e-9);
+        // 载入的标注不算未保存修改。
+        assert!(!app.dirty, "载入的标注不应标记为未保存");
+        assert!(
+            app.status.contains("已载入标注"),
+            "状态提示异常：{}",
+            app.status
         );
     }
 

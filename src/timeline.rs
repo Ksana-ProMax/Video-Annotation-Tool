@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use egui::{pos2, Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Vec2};
 
-use crate::annotation::Annotation;
+use crate::annotation::{clamp_new_range, fit_min_len, min_interval_len, Annotation};
 
 /// 车道名列宽（px）。
 const NAME_COL_W: f32 = 92.0;
@@ -40,6 +40,93 @@ const RULER_STEPS: [f64; 13] = [
 const SEEK_THROTTLE_MS: u64 = 120;
 /// 松开鼠标时判定"位置未变化"的容差（秒）。
 const SEEK_EPSILON: f64 = 0.001;
+/// 缩放上限：可见跨度最小为视频总时长的 1/1000。
+const MAX_ZOOM: f64 = 1000.0;
+/// 每格滚轮的缩放系数。
+const ZOOM_STEP: f64 = 1.15;
+/// 横向滚动条滑块的最小宽度（px）。
+const HSCROLL_THUMB_MIN_W: f32 = 24.0;
+/// 选中的区间块向外扩张的像素数（比未选中的大一圈）。
+const SELECTED_GROW: f32 = 2.0;
+/// 读数文本与区间块之间的距离（px）。
+const READOUT_GAP: f32 = 4.0;
+/// 节点记号在标尺内的顶部偏移（px，位于播放头之下）。
+const NODE_MARK_TOP: f32 = 11.0;
+/// 节点记号菱形的高度（px）。
+const NODE_MARK_H: f32 = 11.0;
+/// 节点记号的命中半径（px）。
+const NODE_HIT_PX: f32 = 7.0;
+/// 节点记号颜色（橙）。
+const NODE_COLOR: Color32 = Color32::from_rgb(255, 145, 0);
+
+/// 时间轴横向视口：当前可见的时间窗口 [start, end]（秒）。
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Viewport {
+    /// 可见窗口起点（秒）。
+    pub start: f64,
+    /// 可见窗口终点（秒）。
+    pub end: f64,
+}
+
+impl Viewport {
+    /// 覆盖整段时长。
+    pub fn full(duration: f64) -> Self {
+        let d = if duration.is_finite() && duration > 0.0 {
+            duration
+        } else {
+            0.0
+        };
+        Self { start: 0.0, end: d }
+    }
+
+    /// 可见跨度（秒）。
+    pub fn span(&self) -> f64 {
+        (self.end - self.start).max(0.0)
+    }
+
+    /// 有效跨度：跨度为 0 时按 1 秒处理，避免除零。
+    fn eff_span(&self) -> f64 {
+        let s = self.span();
+        if s > 0.0 {
+            s
+        } else {
+            1.0
+        }
+    }
+
+    /// 时间 → x 坐标。
+    pub fn time_to_x(&self, t: f64, left: f32, width: f32) -> f32 {
+        left + ((t - self.start) / self.eff_span()) as f32 * width
+    }
+
+    /// x 坐标 → 时间；与 [`Viewport::time_to_x`] 互为逆运算。
+    pub fn x_to_time(&self, x: f32, left: f32, width: f32) -> f64 {
+        if width <= 0.0 {
+            return self.start;
+        }
+        self.start + ((x - left) / width) as f64 * self.eff_span()
+    }
+
+    /// 钳制到 [0, duration] 且 start <= end。
+    pub fn clamp_to(&mut self, duration: f64) {
+        let d = if duration.is_finite() && duration > 0.0 {
+            duration
+        } else {
+            0.0
+        };
+        if !self.start.is_finite() {
+            self.start = 0.0;
+        }
+        if !self.end.is_finite() {
+            self.end = d;
+        }
+        self.start = self.start.clamp(0.0, d);
+        self.end = self.end.clamp(0.0, d);
+        if self.end < self.start {
+            self.end = self.start;
+        }
+    }
+}
 
 /// 时间轴尺寸指标：可视高度受限，车道超出部分靠内部滚动查看。
 #[derive(Debug, Clone, Copy)]
@@ -57,11 +144,11 @@ impl Metrics {
     fn of(lane_count: usize) -> Self {
         let lanes_content_h = lane_count as f32 * LANE_H;
         let lanes_view_max = (MAX_TIMELINE_H - RULER_H - BTN_H).max(LANE_H);
-        let lanes_view_h = lanes_content_h.min(lanes_view_max);
+        let lanes_h = lanes_content_h.min(lanes_view_max);
         Self {
             lanes_view_max,
             max_scroll: (lanes_content_h - lanes_view_max).max(0.0),
-            total_h: RULER_H + lanes_view_h + BTN_H,
+            total_h: RULER_H + lanes_h + BTN_H,
         }
     }
 }
@@ -81,6 +168,8 @@ struct Layout {
     track: Rect,
     /// 纵向滚动条区域（无滚动时宽度为 0）。
     scrollbar: Rect,
+    /// 横向滚动条区域（按钮行内、轨道宽度范围）。
+    hscroll: Rect,
     /// 新增车道按钮行（左下角，车道名列下方）。
     btn: Rect,
     /// 车道区纵向滚动偏移（px）。
@@ -153,6 +242,11 @@ enum Drag {
 /// 轨道区的命中结果。
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Hit {
+    /// 标尺上的节点记号（优先于播放头定位）。
+    Node {
+        /// 节点时间（秒）。
+        time: f64,
+    },
     /// 标尺区（含播放头指针）。
     Seek {
         /// 是否命中播放头指针本体。
@@ -184,7 +278,7 @@ enum Hit {
 }
 
 /// 时间轴控件的视图状态（选中项、拖拽状态、正在改名的车道）。
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Timeline {
     /// 选中的区间（车道下标, 区间下标）。
     selection: Option<(usize, usize)>,
@@ -198,6 +292,8 @@ pub struct Timeline {
     drag: Drag,
     /// 拖拽过程中的时间（创建预览的终点 / 播放头位置）。
     preview_end: f64,
+    /// 创建预览的钳制后区间（秒），与数据层写入结果一致。
+    preview_range: (f64, f64),
     /// 上一次发出 seek 的时刻（拖动节流用）。
     last_seek: Option<Instant>,
     /// 上一次发出 seek 的目标时间（秒）。
@@ -212,14 +308,57 @@ pub struct Timeline {
     scroll_y: f32,
     /// 是否正在拖动纵向滚动条滑块。
     scroll_dragging: bool,
+    /// 是否正在拖动横向滚动条滑块。
+    hscroll_dragging: bool,
     /// 上一次记录的按钮行位置（用于变化时输出日志）。
     last_btn_row: Option<[f32; 4]>,
+    /// 横向视口：当前可见的时间窗口。
+    view: Viewport,
+    /// 缩放倍率（>= 1.0，1.0 表示整段时长铺满轨道宽度）。
+    zoom: f64,
+    /// 节点记号时间（秒，升序）。
+    nodes: Vec<f64>,
+    /// 上一次的视频时长（用于检测换视频并重置视口）。
+    last_duration: Option<f64>,
+    /// 上一次的播放指针位置（用于判断播放指针是否真的移动过）。
+    last_position: Option<f64>,
+    /// 用户是否主动平移过视口（为 true 时播放指针不再抢回视口）。
+    manual_pan: bool,
+}
+
+impl Default for Timeline {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Timeline {
     /// 新建时间轴控件。
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            selection: None,
+            renaming: None,
+            rename_buf: String::new(),
+            rename_focus_requested: false,
+            drag: Drag::None,
+            preview_end: 0.0,
+            preview_range: (0.0, 0.0),
+            last_seek: None,
+            last_seek_time: 0.0,
+            seek_count: 0,
+            skip_count: 0,
+            skipped_label: String::new(),
+            scroll_y: 0.0,
+            scroll_dragging: false,
+            hscroll_dragging: false,
+            last_btn_row: None,
+            view: Viewport::default(),
+            zoom: 1.0,
+            nodes: Vec::new(),
+            last_duration: None,
+            last_position: None,
+            manual_pan: false,
+        }
     }
 
     /// 绘制时间轴并处理本帧交互，返回交互结果。
@@ -229,6 +368,7 @@ impl Timeline {
         annotation: &mut Annotation,
         duration: f64,
         position: f64,
+        interactive: bool,
     ) -> TimelineResponse {
         let mut resp = TimelineResponse::default();
         let metrics = Metrics::of(annotation.lanes.len());
@@ -236,20 +376,38 @@ impl Timeline {
         // 高度受 MAX_TIMELINE_H 限制，车道过多时不再撑高下方窗口。
         let (area, _) = ui.allocate_exact_size(Vec2::new(total_w, metrics.total_h), Sense::hover());
 
+        // 换视频（时长变化）时重置视口与缩放。
+        self.sync_duration(duration);
+
         // 滚动偏移随内容高度钳制，删除车道后不会越界。
         self.scroll_y = self.scroll_y.clamp(0.0, metrics.max_scroll);
         let layout = self.build_layout(area, &metrics);
 
-        // 滚动处理可能改变偏移，处理后用新偏移重建布局。
+        // alt+滚轮缩放（优先于纵向滚动），再处理纵向滚动与横向滚动条。
+        self.handle_zoom(ui, &layout, duration);
         self.handle_scroll(ui, &layout);
+        self.handle_hscroll(ui, &layout, duration);
+
+        // 滚动处理可能改变偏移，处理后用新偏移重建布局。
         let layout = self.build_layout(area, &metrics);
+
+        // 缩放后播放指针移出可见窗口时自动平移视口。
+        self.follow_playhead(duration, position);
 
         // 右列：标尺 + 全部车道轨道（整块自绘并自行命中测试）。
         // 必须先于左列绘制：轨道底纹是不透明填充，晚画会盖住车道名与按钮。
-        self.handle_track(ui, &layout, annotation, duration, position, &mut resp);
+        self.handle_track(
+            ui,
+            &layout,
+            annotation,
+            duration,
+            position,
+            interactive,
+            &mut resp,
+        );
 
         // 左列：车道名列（与车道区同步滚动），最后绘制以保证盖在轨道底纹之上。
-        self.draw_name_column(ui, annotation, &layout, &mut resp);
+        self.draw_name_column(ui, annotation, &layout, interactive, &mut resp);
 
         // Delete 键删除选中区间。
         let delete = ui.input(|i| i.key_pressed(egui::Key::Delete));
@@ -258,6 +416,24 @@ impl Timeline {
             resp.changed = true;
         }
         resp
+    }
+
+    /// 视频时长变化（换视频）时重置视口与缩放。
+    fn sync_duration(&mut self, duration: f64) {
+        if self.last_duration == Some(duration) {
+            return;
+        }
+        let previous = self.last_duration;
+        self.last_duration = Some(duration);
+        self.view = Viewport::full(duration);
+        self.zoom = 1.0;
+        log::info!(
+            "视频时长由 {:?} 变为 {:.3}s，重置视口为 [{:.3}, {:.3}]（缩放 1.0）",
+            previous,
+            duration,
+            self.view.start,
+            self.view.end
+        );
     }
 
     /// 由分配到的区域与尺寸指标构造布局。
@@ -272,6 +448,12 @@ impl Timeline {
             area.min + Vec2::new(0.0, RULER_H),
             Vec2::new(total_w, lanes_h),
         );
+        // 按钮行固定在左下角：以 area 左边界为起点，不能越过右边界。
+        let btn = Rect::from_min_max(
+            area.min + Vec2::new(0.0, area.height() - BTN_H),
+            area.min + Vec2::new(NAME_COL_W, area.height()),
+        );
+        let track_left = area.min.x + NAME_COL_W;
         Layout {
             area,
             ruler,
@@ -288,14 +470,79 @@ impl Timeline {
                 lanes.min + Vec2::new(total_w - scroll_w, 0.0),
                 Vec2::new(scroll_w, lanes_h),
             ),
-            // 按钮行固定在左下角：以 area 左边界为起点，不能越过右边界。
-            btn: Rect::from_min_max(
-                area.min + Vec2::new(0.0, area.height() - BTN_H),
-                area.min + Vec2::new(NAME_COL_W, area.height()),
+            // 横向滚动条：按钮行内、轨道宽度范围，与纵向滚动条（车道区右侧）不重叠。
+            hscroll: Rect::from_min_max(
+                pos2(track_left, btn.top()),
+                pos2(track_left + track_w, btn.bottom()),
             ),
+            btn,
             scroll_y: self.scroll_y,
             max_scroll: metrics.max_scroll,
         }
+    }
+
+    /// alt+滚轮缩放：指针必须落在时间轴区域内，且以指针位置为锚点。
+    fn handle_zoom(&mut self, ui: &egui::Ui, layout: &Layout, duration: f64) {
+        if !ui.input(|i| i.modifiers.alt) {
+            return;
+        }
+        let Some(p) = ui.input(|i| i.pointer.latest_pos()) else {
+            return;
+        };
+        // 指针不在标注区域内时，alt+滚轮无效。
+        if !layout.area.contains(p) {
+            return;
+        }
+        let delta = ui.input(|i| i.smooth_scroll_delta.y);
+        if delta.abs() < 0.01 {
+            return;
+        }
+
+        let factor = if delta > 0.0 { ZOOM_STEP } else { 1.0 / ZOOM_STEP };
+        let old_zoom = self.zoom;
+        let new_zoom = (old_zoom * factor).clamp(1.0, MAX_ZOOM);
+        if (new_zoom - old_zoom).abs() < 1e-9 {
+            log::info!(
+                "时间轴缩放已达下限（zoom=1.0，可见跨度=总时长 {:.3}s），忽略本次滚轮",
+                duration
+            );
+            return;
+        }
+
+        let old_view = self.view;
+        let left = layout.track.left();
+        let width = layout.track.width();
+        let old_span = self.view.eff_span();
+        // 锚点：缩放前后指针指向的时刻必须保持不变。
+        let anchor_t = self.view.x_to_time(p.x, left, width);
+        let rel = ((anchor_t - self.view.start) / old_span).clamp(0.0, 1.0);
+
+        self.zoom = new_zoom;
+        // 用户主动缩放：暂停"播放指针自动跟随视口"，保留以鼠标为锚点的结果。
+        self.manual_pan = true;
+        // 可见跨度永远不超过视频总时长（缩放下限 1.0）。
+        let new_span = if duration > 0.0 {
+            (duration / new_zoom).min(duration)
+        } else {
+            0.0
+        };
+        let max_start = (duration - new_span).max(0.0);
+        let new_start = (anchor_t - rel * new_span).clamp(0.0, max_start);
+        self.view = Viewport {
+            start: new_start,
+            end: new_start + new_span,
+        };
+        self.view.clamp_to(duration);
+        log::info!(
+            "时间轴缩放 {:.3} → {:.3}：可见区间 [{:.3}, {:.3}] → [{:.3}, {:.3}]（锚点 {:.3}s）",
+            old_zoom,
+            new_zoom,
+            old_view.start,
+            old_view.end,
+            self.view.start,
+            self.view.end,
+            anchor_t
+        );
     }
 
     /// 处理滚轮滚动与滚动条拖动。
@@ -308,9 +555,11 @@ impl Timeline {
         let pressed = ui.input(|i| i.pointer.primary_pressed());
         let down = ui.input(|i| i.pointer.primary_down());
         let released = ui.input(|i| i.pointer.primary_released());
+        // alt+滚轮用于缩放，不能同时触发纵向滚动。
+        let alt = ui.input(|i| i.modifiers.alt);
 
         // 鼠标滚轮：指针位于时间轴内时滚动车道区。
-        if pointer.is_some_and(|p| layout.area.contains(p)) {
+        if !alt && pointer.is_some_and(|p| layout.area.contains(p)) {
             let delta = ui.input(|i| i.smooth_scroll_delta.y);
             if delta.abs() > 0.01 {
                 self.scroll_y = (self.scroll_y - delta).clamp(0.0, layout.max_scroll);
@@ -354,6 +603,128 @@ impl Timeline {
         }
     }
 
+    /// 处理横向滚动条：拖动滑块平移视口，点击滑块外按比例跳转。
+    fn handle_hscroll(&mut self, ui: &egui::Ui, layout: &Layout, duration: f64) {
+        let pressed = ui.input(|i| i.pointer.primary_pressed());
+        let down = ui.input(|i| i.pointer.primary_down());
+        let released = ui.input(|i| i.pointer.primary_released());
+        let pointer = ui.input(|i| i.pointer.latest_pos());
+        let thumb = hscroll_thumb(layout.hscroll, &self.view, duration);
+
+        if pressed {
+            if let Some(p) = pointer.filter(|p| layout.hscroll.contains(*p)) {
+                if self.zoom > 1.0 && thumb.contains(p) {
+                    self.hscroll_dragging = true;
+                    log::info!("开始拖动横向滚动条滑块");
+                } else {
+                    let start =
+                        hscroll_start_at(layout.hscroll, p.x, duration) - self.view.span() * 0.5;
+                    self.set_view_start(start, duration);
+                    log::info!("点击横向滚动条：视口起点 → {:.3}s", self.view.start);
+                }
+                // 用户主动平移：暂停"播放指针自动跟随视口"，别把视口抢回去。
+                self.manual_pan = true;
+            }
+        }
+        if self.hscroll_dragging && down {
+            if let Some(p) = pointer {
+                let left = p.x - thumb.width() * 0.5;
+                let start = hscroll_start_at(layout.hscroll, left, duration);
+                self.set_view_start(start, duration);
+                self.manual_pan = true;
+            }
+        }
+        if released {
+            self.hscroll_dragging = false;
+        }
+    }
+
+    /// 设置视口起点（保持可见跨度不变）。
+    fn set_view_start(&mut self, start: f64, duration: f64) {
+        let span = self.view.span();
+        let max_start = (duration - span).max(0.0);
+        let start = start.clamp(0.0, max_start);
+        self.view = Viewport {
+            start,
+            end: start + span,
+        };
+    }
+
+    /// 缩放后播放指针移出可见窗口时，自动平移视口使其居中。
+    fn follow_playhead(&mut self, duration: f64, position: f64) {
+        // 只有播放指针自己移动过才跟随；用户手动平移视口时不要抢回。
+        let moved = self.last_position != Some(position);
+        self.last_position = Some(position);
+        if self.zoom <= 1.0 || !moved {
+            return;
+        }
+        if position >= self.view.start && position <= self.view.end {
+            // 播放指针回到可视窗口内：解除手动平移，之后恢复自动跟随。
+            self.manual_pan = false;
+            return;
+        }
+        if self.manual_pan {
+            // 用户正在手动查看别的区间，不抢回视口。
+            return;
+        }
+        let old = self.view;
+        let span = self.view.span();
+        let start = (position - span * 0.5).clamp(0.0, (duration - span).max(0.0));
+        self.view = Viewport {
+            start,
+            end: start + span,
+        };
+        log::info!(
+            "播放指针 {:.3}s 移出可见区间 [{:.3}, {:.3}]，视口平移到 [{:.3}, {:.3}]",
+            position,
+            old.start,
+            old.end,
+            self.view.start,
+            self.view.end
+        );
+    }
+
+    /// 指针位置对应的时刻，钳制到可见窗口与视频时长的交集。
+    fn time_at(&self, x: f32, duration: f64, layout: &Layout) -> f64 {
+        let t = self
+            .view
+            .x_to_time(x, layout.track.left(), layout.track.width());
+        let lo = self.view.start.max(0.0);
+        let hi = self.view.end.min(duration.max(0.0));
+        if hi < lo {
+            return lo;
+        }
+        t.clamp(lo, hi)
+    }
+
+    /// 计算新建区间的钳制后范围（与数据层一致），用于拖动预览。
+    fn clamped_range(
+        &self,
+        annotation: &Annotation,
+        lane: usize,
+        anchor: f64,
+        mouse: f64,
+        duration: f64,
+    ) -> (f64, f64) {
+        let Some(l) = annotation.lanes.get(lane) else {
+            return (anchor.min(mouse), anchor.max(mouse));
+        };
+        let (s, e) = clamp_new_range(&l.intervals, anchor, mouse);
+        let min_len = min_interval_len(duration);
+        // 与数据层同一套撑长规则，保证预览与最终写入完全一致。
+        let (s, e) = fit_min_len(&l.intervals, s, e, min_len);
+        if e - s < min_len {
+            log::warn!(
+                "预览区间 [{:.3}, {:.3}] 长度 {:.3}s 小于最小 {:.3}s：空隙不足，实际不会创建",
+                s,
+                e,
+                e - s,
+                min_len
+            );
+        }
+        (s, e)
+    }
+
     /// 删除当前选中的区间，返回是否真的删除了。
     pub fn delete_selected(&mut self, annotation: &mut Annotation) -> bool {
         let Some((lane, index)) = self.selection else {
@@ -374,12 +745,50 @@ impl Timeline {
         self.selection
     }
 
+    /// 清除当前选中的区间（换视频/载入标注后由 app 调用）。
+    pub fn clear_selection(&mut self) {
+        if self.selection.take().is_some() {
+            log::info!("清除选中的时间区域");
+        }
+    }
+
+    /// 在指定时间添加一个节点记号。
+    pub fn add_node(&mut self, time: f64) {
+        if !time.is_finite() {
+            log::warn!("忽略非法节点时间：{}", time);
+            return;
+        }
+        self.nodes.push(time);
+        self.nodes.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        log::info!("添加节点记号 {:.3}s（共 {} 个）", time, self.nodes.len());
+    }
+
+    /// 节点记号列表（按时间升序）。
+    pub fn nodes(&self) -> &[f64] {
+        &self.nodes
+    }
+
+    /// 清除全部节点记号。
+    pub fn clear_nodes(&mut self) {
+        let count = self.nodes.len();
+        self.nodes.clear();
+        log::info!("清除全部节点记号（共 {} 个）", count);
+    }
+
+    /// 清除选中（带原因日志）。
+    fn clear_selection_with_reason(&mut self, reason: &str) {
+        if self.selection.take().is_some() {
+            log::info!("在{}取消选中的时间区域", reason);
+        }
+    }
+
     /// 绘制左列：车道名（双击改名）与新增按钮。
     fn draw_name_column(
         &mut self,
         ui: &mut egui::Ui,
         annotation: &mut Annotation,
         layout: &Layout,
+        interactive: bool,
         resp: &mut TimelineResponse,
     ) {
         for i in 0..annotation.lanes.len() {
@@ -423,6 +832,7 @@ impl Timeline {
                 }
             } else {
                 let name = annotation.lanes[i].name.clone();
+                // 标签本体负责双击改名；单击取消选中由轨道区的命中测试处理。
                 let r = cell.add(egui::Label::new(name).sense(Sense::click()).truncate());
                 if r.double_clicked() {
                     self.renaming = Some(i);
@@ -461,7 +871,8 @@ impl Timeline {
                 )),
         );
         let btn = egui::Button::new("+").min_size(Vec2::new(NAME_COL_W - 12.0, BTN_H - 8.0));
-        if cell.add(btn).clicked() {
+        // 未载入视频时按钮置灰不可点。
+        if cell.add_enabled(interactive, btn).clicked() {
             annotation.add_lane();
             resp.lane_added = true;
             resp.changed = true;
@@ -473,6 +884,7 @@ impl Timeline {
     }
 
     /// 处理轨道区的拖拽状态机并自绘。
+    #[allow(clippy::too_many_arguments)]
     fn handle_track(
         &mut self,
         ui: &egui::Ui,
@@ -480,72 +892,103 @@ impl Timeline {
         annotation: &mut Annotation,
         duration: f64,
         position: f64,
+        interactive: bool,
         resp: &mut TimelineResponse,
     ) {
-        let left = layout.track.left();
-        let width = layout.track.width();
         let pressed = ui.input(|i| i.pointer.primary_pressed());
         let released = ui.input(|i| i.pointer.primary_released());
         let down = ui.input(|i| i.pointer.primary_down());
         let latest = ui.input(|i| i.pointer.latest_pos());
         let hover = ui.input(|i| i.pointer.hover_pos());
 
-        // 悬停：命中边缘时改为缩放光标。
+        // 未载入视频：忽略全部时间轴交互，但仍照常绘制。
+        if !interactive {
+            if pressed {
+                log::info!("未载入视频，忽略本次时间轴交互");
+            }
+            self.drag = Drag::None;
+            self.paint(ui, layout, annotation, duration, position);
+            return;
+        }
+
+        // 悬停：命中边缘时改为缩放光标，命中节点时用指示手型。
         if let Some(p) = hover.filter(|p| layout.interactive(*p)) {
-            match self.hit_test(annotation, layout, duration, position, p) {
+            match self.hit_test(annotation, layout, position, p) {
                 Hit::Edge { .. } => ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal),
                 Hit::Seek { handle: true } => {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal)
                 }
+                Hit::Node { .. } => ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand),
                 _ => {}
             }
         }
 
         // 按下：确定拖拽目标。
         if pressed {
-            if let Some(p) = latest.filter(|p| layout.interactive(*p)) {
-                if self.renaming.is_some() {
-                    self.commit_rename(annotation);
-                    resp.changed = true;
-                }
-                match self.hit_test(annotation, layout, duration, position, p) {
-                    Hit::Seek { .. } => {
-                        self.drag = Drag::Seek;
-                        let t = time_at(p.x, duration, left, width);
-                        self.preview_end = t;
-                        resp.seek = Some(t);
-                        resp.pause_after_seek = true;
-                        self.last_seek = Some(Instant::now());
-                        self.last_seek_time = t;
-                        self.seek_count = 1;
-                        self.skip_count = 0;
-                        log::info!("拖动播放头 seek 到 {:.3}s", t);
+            if let Some(p) = latest {
+                // 车道名列：该行没有时间区域，单击即取消之前选中的时间区域。
+                if hit_lane_name_cell(layout, annotation.lanes.len(), p).is_some() {
+                    self.drag = Drag::None;
+                    self.clear_selection_with_reason("车道名列");
+                } else if let Some(p) = latest.filter(|p| layout.interactive(*p)) {
+                    if self.renaming.is_some() {
+                        self.commit_rename(annotation);
+                        resp.changed = true;
                     }
-                    Hit::Edge { lane, index, edge } => {
-                        self.drag = Drag::Resize {
-                            lane,
-                            index,
-                            edge,
-                            moved: false,
-                        };
-                        log::info!("开始拖动区间端点 车道#{} 区间#{}", lane, index);
-                    }
-                    Hit::Body { lane, index } => {
-                        self.drag = Drag::None;
-                        self.selection = Some((lane, index));
-                    }
-                    Hit::Blank { lane } => {
-                        let t = time_at(p.x, duration, left, width);
-                        self.drag = Drag::Create {
-                            lane,
-                            anchor: t,
-                            press_x: p.x,
-                        };
-                        self.preview_end = t;
-                    }
-                    Hit::None => {
-                        self.drag = Drag::None;
-                        self.selection = None;
+                    match self.hit_test(annotation, layout, position, p) {
+                        Hit::Node { time } => {
+                            // 节点优先于播放头：点击即跳转，不进入拖拽状态。
+                            self.drag = Drag::None;
+                            resp.seek = Some(time);
+                            resp.pause_after_seek = true;
+                            // 用户显式移动了播放指针：恢复视口自动跟随。
+                            self.manual_pan = false;
+                            log::info!("点击节点记号，seek 到 {:.3}s", time);
+                        }
+                        Hit::Seek { .. } => {
+                            self.drag = Drag::Seek;
+                            self.manual_pan = false;
+                            let t = self.time_at(p.x, duration, layout);
+                            self.preview_end = t;
+                            resp.seek = Some(t);
+                            resp.pause_after_seek = true;
+                            self.last_seek = Some(Instant::now());
+                            self.last_seek_time = t;
+                            self.seek_count = 1;
+                            self.skip_count = 0;
+                            log::info!("拖动播放头 seek 到 {:.3}s", t);
+                        }
+                        Hit::Edge { lane, index, edge } => {
+                            self.drag = Drag::Resize {
+                                lane,
+                                index,
+                                edge,
+                                moved: false,
+                            };
+                            log::info!("开始拖动区间端点 车道#{} 区间#{}", lane, index);
+                        }
+                        Hit::Body { lane, index } => {
+                            self.drag = Drag::None;
+                            self.selection = Some((lane, index));
+                            log::info!("选中区间 车道#{} 区间#{}", lane, index);
+                        }
+                        Hit::Blank { lane } => {
+                            let t = self.time_at(p.x, duration, layout);
+                            self.drag = Drag::Create {
+                                lane,
+                                anchor: t,
+                                press_x: p.x,
+                            };
+                            self.preview_end = t;
+                            let range = self.clamped_range(annotation, lane, t, t, duration);
+                            self.preview_range = range;
+                            // 空白处按下即取消之前选中的时间区域。
+                            self.clear_selection_with_reason("车道行空白处");
+                        }
+                        Hit::None => {
+                            self.drag = Drag::None;
+                            self.clear_selection_with_reason("空白处");
+                        }
                     }
                 }
             }
@@ -556,7 +999,7 @@ impl Timeline {
             match self.drag {
                 Drag::Seek => {
                     if let Some(p) = latest {
-                        let t = time_at(p.x, duration, left, width);
+                        let t = self.time_at(p.x, duration, layout);
                         self.preview_end = t;
                         // 节流：拖动过程中最多每 SEEK_THROTTLE_MS 一次 seek。
                         let now = Instant::now();
@@ -584,17 +1027,33 @@ impl Timeline {
                         }
                     }
                 }
-                Drag::Create { .. } => {
+                Drag::Create { lane, anchor, .. } => {
                     if let Some(p) = latest {
-                        self.preview_end = time_at(p.x, duration, left, width);
+                        let t = self.time_at(p.x, duration, layout);
+                        // 只在鼠标时间变化时重新钳制，避免逐帧刷日志。
+                        if (t - self.preview_end).abs() > f64::EPSILON {
+                            let range = self.clamped_range(annotation, lane, anchor, t, duration);
+                            self.preview_end = t;
+                            self.preview_range = range;
+                        }
                     }
                 }
                 Drag::Resize {
                     lane, index, edge, ..
                 } => {
                     if let Some(p) = latest {
-                        let t = time_at(p.x, duration, left, width);
-                        apply_resize(annotation, lane, index, edge, t);
+                        let t = self.time_at(p.x, duration, layout);
+                        if apply_resize(
+                            annotation,
+                            lane,
+                            index,
+                            edge,
+                            t,
+                            min_interval_len(duration),
+                        ) {
+                            // 端点真的动了才算改动，否则未保存标记会漏掉。
+                            resp.changed = true;
+                        }
                         if let Drag::Resize { moved, .. } = &mut self.drag {
                             *moved = true;
                         }
@@ -615,21 +1074,29 @@ impl Timeline {
                     let mut end = self.preview_end;
                     let mut release_x = press_x;
                     if let Some(p) = latest {
-                        end = time_at(p.x, duration, left, width);
+                        end = self.time_at(p.x, duration, layout);
                         release_x = p.x;
                     }
                     let moved = (release_x - press_x).abs();
                     if !is_drag_enough(moved) {
                         log::info!(
-                            "空白处单击（位移 {:.1}px < {:.1}px），不创建区间",
+                            "空白处单击（位移 {:.1}px < {:.1}px），不创建区间，选中已取消",
                             moved,
                             CLICK_THRESHOLD_PX
                         );
                     } else {
-                        let end = if end < anchor { anchor } else { end };
-                        if annotation.add_interval(lane, anchor, end).is_some() {
+                        let min_len = min_interval_len(duration);
+                        // 数据层按 anchor/mouse 钳制重叠，并保证最小长度。
+                        if let Some(index) = annotation.add_interval(lane, anchor, end, min_len) {
                             resp.changed = true;
-                            log::info!("新建区间 车道#{} [{:.3}, {:.3}]", lane, anchor, end);
+                            let iv = annotation.lanes[lane].intervals[index];
+                            log::info!(
+                                "新建区间 车道#{} [{:.3}, {:.3}]（最小长度 {:.3}s）",
+                                lane,
+                                iv.start,
+                                iv.end,
+                                min_len
+                            );
                         }
                     }
                     self.drag = Drag::None;
@@ -642,8 +1109,17 @@ impl Timeline {
                 } => {
                     if moved {
                         if let Some(p) = latest {
-                            let t = time_at(p.x, duration, left, width);
-                            apply_resize(annotation, lane, index, edge, t);
+                            let t = self.time_at(p.x, duration, layout);
+                            if apply_resize(
+                                annotation,
+                                lane,
+                                index,
+                                edge,
+                                t,
+                                min_interval_len(duration),
+                            ) {
+                                resp.changed = true;
+                            }
                         }
                         log::info!("区间调整完成 车道#{} 区间#{}", lane, index);
                     }
@@ -652,7 +1128,7 @@ impl Timeline {
                 Drag::Seek => {
                     // 松开鼠标：补发最终位置，保证落点准确。
                     if let Some(p) = latest {
-                        let t = time_at(p.x, duration, left, width);
+                        let t = self.time_at(p.x, duration, layout);
                         self.preview_end = t;
                         if (t - self.last_seek_time).abs() > SEEK_EPSILON {
                             resp.seek = Some(t);
@@ -678,24 +1154,26 @@ impl Timeline {
         self.paint(ui, layout, annotation, duration, position);
     }
 
-    /// 轨道区命中测试：标尺 > 区间边缘 > 区间块 > 空白。
+    /// 轨道区命中测试：节点 > 标尺 > 区间边缘 > 区间块 > 空白。
     fn hit_test(
         &self,
         annotation: &Annotation,
         layout: &Layout,
-        duration: f64,
         position: f64,
         p: Pos2,
     ) -> Hit {
         let left = layout.track.left();
         let width = layout.track.width();
 
-        // 标尺区：点击即定位播放头。
+        // 标尺区：节点记号优先，其次才是播放头定位。
         if layout.ruler.contains(p) {
             if !layout.ruler_track.contains(p) {
                 return Hit::None;
             }
-            let hx = time_to_x(position, duration, left, width);
+            if let Some(time) = self.hit_node(p, layout) {
+                return Hit::Node { time };
+            }
+            let hx = self.view.time_to_x(position, left, width);
             let handle = (p.x - hx).abs() <= PLAYHEAD_W && p.y < layout.ruler.top() + PLAYHEAD_H;
             return Hit::Seek { handle };
         }
@@ -721,21 +1199,22 @@ impl Timeline {
             return Hit::None;
         }
 
-        // 边缘优先于块体。
+        // 边缘优先于块体（只命中可见窗口内的边缘）。
         let mut best: Option<(f32, usize, Edge)> = None;
         for (i, iv) in annotation.lanes[lane].intervals.iter().enumerate() {
-            let x0 = time_to_x(iv.start, duration, left, width);
-            let x1 = time_to_x(iv.end, duration, left, width);
+            let x0 = self.view.time_to_x(iv.start, left, width);
+            let x1 = self.view.time_to_x(iv.end, left, width);
             if x1 - x0 <= 3.0 {
                 continue;
             }
-            let d0 = (p.x - x0).abs();
-            let d1 = (p.x - x1).abs();
-            if d0 <= EDGE_PX && best.is_none_or(|b| d0 < b.0) {
-                best = Some((d0, i, Edge::Start));
-            }
-            if d1 <= EDGE_PX && best.is_none_or(|b| d1 < b.0) {
-                best = Some((d1, i, Edge::End));
+            for (x, edge) in [(x0, Edge::Start), (x1, Edge::End)] {
+                if x < layout.track.left() - 0.5 || x > layout.track.right() + 0.5 {
+                    continue;
+                }
+                let d = (p.x - x).abs();
+                if d <= EDGE_PX && best.is_none_or(|b| d < b.0) {
+                    best = Some((d, i, edge));
+                }
             }
         }
         if let Some((_, index, edge)) = best {
@@ -743,13 +1222,36 @@ impl Timeline {
         }
 
         for (i, iv) in annotation.lanes[lane].intervals.iter().enumerate() {
-            let x0 = time_to_x(iv.start, duration, left, width);
-            let x1 = time_to_x(iv.end, duration, left, width);
+            let x0 = self.view.time_to_x(iv.start, left, width);
+            let x1 = self.view.time_to_x(iv.end, left, width);
             if p.x >= x0 && p.x <= x1 {
                 return Hit::Body { lane, index: i };
             }
         }
         Hit::Blank { lane }
+    }
+
+    /// 标尺上的节点记号命中（返回节点时间）。
+    fn hit_node(&self, p: Pos2, layout: &Layout) -> Option<f64> {
+        let top = layout.ruler.top() + NODE_MARK_TOP;
+        if p.y < top || p.y > top + NODE_MARK_H {
+            return None;
+        }
+        let mut best: Option<(f32, f64)> = None;
+        for &node in &self.nodes {
+            let x = self
+                .view
+                .time_to_x(node, layout.ruler_track.left(), layout.ruler_track.width());
+            if x < layout.ruler_track.left() - NODE_HIT_PX || x > layout.ruler_track.right() + NODE_HIT_PX
+            {
+                continue;
+            }
+            let d = (p.x - x).abs();
+            if d <= NODE_HIT_PX && best.is_none_or(|b| d < b.0) {
+                best = Some((d, node));
+            }
+        }
+        best.map(|(_, node)| node)
     }
 
     /// 自绘轨道区：底纹、标尺、区间块、创建预览、播放头与滚动条。
@@ -770,20 +1272,18 @@ impl Timeline {
             let painter = ui.painter_at(layout.ruler);
             painter.rect_filled(layout.ruler, 0.0, vis.panel_fill);
             let font = FontId::proportional(10.0);
-            let step = choose_step(duration, width);
+            // 刻度间隔按可见跨度选择，而不是视频总时长。
+            let step = choose_step(self.view.span(), width);
             let bottom = layout.ruler.bottom();
             painter.line_segment(
                 [pos2(layout.ruler_track.left(), bottom), pos2(layout.ruler_track.right(), bottom)],
                 vis.noninteractive().bg_stroke,
             );
-            let ticks = if duration > 0.0 {
-                (duration / step).floor() as i64
-            } else {
-                0
-            };
-            for i in 0..=ticks {
+            let first = (self.view.start / step).ceil() as i64;
+            let last = (self.view.end / step).floor() as i64;
+            for i in first..=last {
                 let t = i as f64 * step;
-                let x = time_to_x(t, duration, left, width);
+                let x = self.view.time_to_x(t, left, width);
                 if x < left - 1.0 || x > layout.ruler_track.right() + 1.0 {
                     continue;
                 }
@@ -809,6 +1309,8 @@ impl Timeline {
                     vis.weak_text_color(),
                 );
             }
+            // 节点记号：画在刻度之上、播放头之下。
+            self.paint_nodes(ui, layout);
         }
 
         // 车道区底纹与车道行。
@@ -826,17 +1328,23 @@ impl Timeline {
             }
         }
 
-        // 区间块。
+        // 区间块（选中的块比其它块大一圈）。
         {
             let painter = ui.painter_at(layout.lanes);
             for (i, lane) in annotation.lanes.iter().enumerate() {
                 let row = lane_row(layout, i);
                 for (j, iv) in lane.intervals.iter().enumerate() {
-                    let x0 = time_to_x(iv.start, duration, left, width);
-                    let x1 = time_to_x(iv.end, duration, left, width);
-                    let block = block_rect(x0, x1, row);
+                    let selected = self.selection == Some((i, j));
+                    let x0 = self.view.time_to_x(iv.start, left, width);
+                    let x1 = self.view.time_to_x(iv.end, left, width);
+                    let x0 = x0.clamp(layout.track.left(), layout.track.right());
+                    let x1 = x1.clamp(layout.track.left(), layout.track.right());
+                    if x1 <= x0 {
+                        continue;
+                    }
+                    let block = block_rect_for(x0, x1, row, selected);
                     painter.rect_filled(block, 3.0, lane.color);
-                    let stroke = if self.selection == Some((i, j)) {
+                    let stroke = if selected {
                         Stroke::new(2.0, Color32::WHITE)
                     } else {
                         Stroke::new(1.0, lane.color.gamma_multiply(0.55))
@@ -849,16 +1357,24 @@ impl Timeline {
         // 拖动过程中的实时区间显示。
         {
             let painter = ui.painter_at(layout.lanes);
-            if let Drag::Create { lane, anchor, .. } = self.drag {
+            if let Drag::Create { lane, .. } = self.drag {
                 let row = lane_row(layout, lane);
-                let x0 = time_to_x(anchor, duration, left, width);
-                let x1 = time_to_x(self.preview_end, duration, left, width);
+                // 预览显示钳制后的合法范围（与最终写入一致）。
+                let (s, e) = self.preview_range;
+                let x0 = self.view.time_to_x(s, left, width);
+                let x1 = self.view.time_to_x(e, left, width);
                 let block = block_rect(x0.min(x1), x0.max(x1), row);
-                let color = annotation
-                    .lanes
-                    .get(lane)
-                    .map(|l| l.color)
-                    .unwrap_or(Color32::WHITE);
+                // 空隙放不下最小长度时最终不会创建，预览改用警示色。
+                let blocked = (e - s) < min_interval_len(duration);
+                let color = if blocked {
+                    Color32::from_rgb(230, 90, 90)
+                } else {
+                    annotation
+                        .lanes
+                        .get(lane)
+                        .map(|l| l.color)
+                        .unwrap_or(Color32::WHITE)
+                };
                 painter.rect_filled(
                     block,
                     3.0,
@@ -870,21 +1386,23 @@ impl Timeline {
                     Stroke::new(1.5, Color32::WHITE),
                     StrokeKind::Middle,
                 );
-                // 实时区间读数：起点 → 终点。
-                let (s, e) = if self.preview_end < anchor {
-                    (self.preview_end, anchor)
+                // 实时区间读数：钳制后的起点 → 终点，位置钳制在轨道内。
+                let text = if blocked {
+                    format!("{:.3}s → {:.3}s（空间不足，无法创建）", s, e)
                 } else {
-                    (anchor, self.preview_end)
+                    format!("{:.3}s → {:.3}s", s, e)
                 };
+                let font = FontId::proportional(11.0);
+                let x = readout_x(block, layout.track, label_width(ui, &text, &font));
                 painter.text(
-                    pos2(block.left() + 4.0, row.top() + 2.0),
+                    pos2(x, row.top() + 2.0),
                     Align2::LEFT_TOP,
-                    format!("{:.3}s → {:.3}s", s, e),
-                    FontId::proportional(11.0),
+                    text,
+                    font,
                     Color32::WHITE,
                 );
             }
-            // 调整端点时的实时读数。
+            // 调整端点时的实时读数（跟随当前区间的实时几何位置）。
             if let Drag::Resize { lane, index, .. } = self.drag {
                 if let Some(iv) = annotation
                     .lanes
@@ -892,11 +1410,17 @@ impl Timeline {
                     .and_then(|l| l.intervals.get(index))
                 {
                     let row = lane_row(layout, lane);
+                    let x0 = self.view.time_to_x(iv.start, left, width);
+                    let x1 = self.view.time_to_x(iv.end, left, width);
+                    let block = block_rect(x0.min(x1), x0.max(x1), row);
+                    let text = format!("{:.3}s → {:.3}s", iv.start, iv.end);
+                    let font = FontId::proportional(11.0);
+                    let x = readout_x(block, layout.track, label_width(ui, &text, &font));
                     painter.text(
-                        pos2(layout.track.left() + 4.0, row.top() + 2.0),
+                        pos2(x, row.top() + 2.0),
                         Align2::LEFT_TOP,
-                        format!("{:.3}s → {:.3}s", iv.start, iv.end),
-                        FontId::proportional(11.0),
+                        text,
+                        font,
                         Color32::WHITE,
                     );
                 }
@@ -906,7 +1430,9 @@ impl Timeline {
         // 播放头指针与竖线。
         {
             let painter = ui.painter();
-            let hx = time_to_x(position, duration, left, width)
+            let hx = self
+                .view
+                .time_to_x(position, left, width)
                 .clamp(layout.ruler_track.left(), layout.ruler_track.right());
             let top = layout.ruler.top();
             let _ = painter.add(Shape::convex_polygon(
@@ -942,6 +1468,55 @@ impl Timeline {
                 StrokeKind::Inside,
             );
         }
+
+        // 横向滚动条（按钮行内）：无内容可滚动时不画滑块，但保留占位区域。
+        {
+            let painter = ui.painter_at(layout.hscroll);
+            painter.rect_filled(layout.hscroll, 2.0, vis.extreme_bg_color);
+            if self.zoom > 1.0 {
+                let thumb = hscroll_thumb(layout.hscroll, &self.view, duration);
+                let fill = if self.hscroll_dragging {
+                    vis.widgets.active.bg_fill
+                } else {
+                    vis.widgets.inactive.bg_fill
+                };
+                painter.rect_filled(thumb, 3.0, fill);
+                painter.rect_stroke(
+                    thumb,
+                    3.0,
+                    vis.noninteractive().bg_stroke,
+                    StrokeKind::Inside,
+                );
+            }
+        }
+    }
+
+    /// 绘制标尺上的节点记号（橙色菱形）。
+    fn paint_nodes(&self, ui: &egui::Ui, layout: &Layout) {
+        if self.nodes.is_empty() {
+            return;
+        }
+        let painter = ui.painter_at(layout.ruler);
+        let cy = layout.ruler.top() + NODE_MARK_TOP + NODE_MARK_H * 0.5;
+        let half = NODE_MARK_H * 0.5;
+        for &node in &self.nodes {
+            let x = self
+                .view
+                .time_to_x(node, layout.ruler_track.left(), layout.ruler_track.width());
+            if x < layout.ruler_track.left() - half || x > layout.ruler_track.right() + half {
+                continue;
+            }
+            painter.add(Shape::convex_polygon(
+                vec![
+                    pos2(x, cy - half),
+                    pos2(x + half, cy),
+                    pos2(x, cy + half),
+                    pos2(x - half, cy),
+                ],
+                NODE_COLOR,
+                Stroke::new(1.0, Color32::WHITE),
+            ));
+        }
     }
 
     /// 提交改名。
@@ -963,19 +1538,17 @@ impl Timeline {
     }
 }
 
-/// 时间 → x 坐标；`duration <= 0` 时按 1 秒处理。
-pub fn time_to_x(t: f64, duration: f64, left: f32, width: f32) -> f32 {
-    let d = if duration > 0.0 { duration } else { 1.0 };
-    left + (t / d) as f32 * width
-}
-
-/// x 坐标 → 时间；与 [`time_to_x`] 互为逆运算。
-pub fn x_to_time(x: f32, duration: f64, left: f32, width: f32) -> f64 {
-    let d = if duration > 0.0 { duration } else { 1.0 };
-    if width <= 0.0 {
-        return 0.0;
+/// 命中车道名列（左侧名字区域）所在的行，返回车道下标。
+fn hit_lane_name_cell(layout: &Layout, lane_count: usize, p: Pos2) -> Option<usize> {
+    if !layout.lanes.contains(p) || p.x >= layout.track.left() {
+        return None;
     }
-    ((x - left) / width) as f64 * d
+    let local_y = p.y - layout.lanes.top() + layout.scroll_y;
+    if local_y < 0.0 {
+        return None;
+    }
+    let row = (local_y / LANE_H).floor() as usize;
+    (row < lane_count).then_some(row)
 }
 
 /// 车道行的矩形（按纵向滚动偏移定位）。
@@ -1024,6 +1597,29 @@ fn scrollbar_thumb(layout: &Layout) -> Rect {
     )
 }
 
+/// 横向滚动条滑块矩形：左边距按视口起点比例，宽度按可见跨度比例。
+fn hscroll_thumb(track: Rect, view: &Viewport, duration: f64) -> Rect {
+    let d = if duration > 0.0 { duration } else { 1.0 };
+    let left = track.left() + (view.start / d) as f32 * track.width();
+    let w = (view.span() / d) as f32 * track.width();
+    Rect::from_min_size(
+        pos2(left, track.top()),
+        Vec2::new(
+            w.clamp(HSCROLL_THUMB_MIN_W.min(track.width()), track.width()),
+            track.height(),
+        ),
+    )
+}
+
+/// 横向滚动条滑块左边缘对应的视口起点（秒）。
+fn hscroll_start_at(track: Rect, x: f32, duration: f64) -> f64 {
+    if track.width() <= 0.0 {
+        return 0.0;
+    }
+    let d = if duration > 0.0 { duration } else { 1.0 };
+    (((x - track.left()) / track.width()) as f64 * d).max(0.0)
+}
+
 /// 区间块矩形：两端各留一点间隙。
 fn block_rect(x0: f32, x1: f32, row: Rect) -> Rect {
     let a = x0 + BLOCK_GAP;
@@ -1031,31 +1627,78 @@ fn block_rect(x0: f32, x1: f32, row: Rect) -> Rect {
     Rect::from_min_max(pos2(a, row.top() + 4.0), pos2(b, row.bottom() - 4.0))
 }
 
-/// 指针位置对应的时刻，钳制到有效区间。
-fn time_at(x: f32, duration: f64, left: f32, width: f32) -> f64 {
-    let t = x_to_time(x, duration, left, width);
-    if duration > 0.0 {
-        t.clamp(0.0, duration)
-    } else {
-        t.max(0.0)
+/// 区间块矩形：选中的块向外扩张一圈，且不越过车道行边界。
+fn block_rect_for(x0: f32, x1: f32, row: Rect, selected: bool) -> Rect {
+    let base = block_rect(x0, x1, row);
+    if !selected {
+        return base;
     }
+    let top = (base.top() - SELECTED_GROW).max(row.top());
+    let bottom = (base.bottom() + SELECTED_GROW).min(row.bottom());
+    Rect::from_min_max(
+        pos2(base.left() - SELECTED_GROW, top),
+        pos2(base.right() + SELECTED_GROW, bottom),
+    )
 }
 
-/// 拖动端点：只改被拖动的一端，且不越过另一端。
-fn apply_resize(annotation: &mut Annotation, lane: usize, index: usize, edge: Edge, t: f64) {
+/// 读数 x 坐标：跟随块的左边缘，但永远钳制在轨道矩形内。
+fn readout_x(block: Rect, track: Rect, text_w: f32) -> f32 {
+    let max_x = track.right() - text_w - READOUT_GAP;
+    if max_x < track.left() {
+        // 文本比轨道还宽：贴轨道左边缘。
+        return track.left();
+    }
+    (block.left() + READOUT_GAP).clamp(track.left(), max_x)
+}
+
+/// 拖动端点：只改被拖动的一端，且不越过另一端；最小长度由数据层保证。
+fn apply_resize(
+    annotation: &mut Annotation,
+    lane: usize,
+    index: usize,
+    edge: Edge,
+    t: f64,
+    min_len: f64,
+) -> bool {
     let Some(iv) = annotation
         .lanes
         .get(lane)
         .and_then(|l| l.intervals.get(index))
+        .copied()
     else {
-        return;
+        return false;
     };
     let (mut start, mut end) = (iv.start, iv.end);
     match edge {
         Edge::Start => start = t.min(end),
         Edge::End => end = t.max(start),
     }
-    annotation.resize_interval(lane, index, start, end);
+    let before = (iv.start, iv.end);
+    annotation.resize_interval(lane, index, start, end, min_len);
+    let Some(after) = annotation
+        .lanes
+        .get(lane)
+        .and_then(|l| l.intervals.get(index))
+        .copied()
+    else {
+        return false;
+    };
+    let changed = (after.start - before.0).abs() > f64::EPSILON
+        || (after.end - before.1).abs() > f64::EPSILON;
+    if changed {
+        log::info!(
+            "区间调整 车道#{} 区间#{}：[{:.3}, {:.3}] → [{:.3}, {:.3}]（长度 {:.3}s，最小 {:.3}s）",
+            lane,
+            index,
+            before.0,
+            before.1,
+            after.start,
+            after.end,
+            after.end - after.start,
+            min_len
+        );
+    }
+    changed
 }
 
 /// 位移是否足以判定为拖拽（而非单击）。
@@ -1063,13 +1706,13 @@ fn is_drag_enough(dx: f32) -> bool {
     dx.abs() >= CLICK_THRESHOLD_PX
 }
 
-/// 按可用宽度选择不重叠的标尺刻度间隔。
-fn choose_step(duration: f64, width: f32) -> f64 {
-    let d = if duration > 0.0 { duration } else { 1.0 };
+/// 按可见跨度与可用宽度选择不重叠的标尺刻度间隔。
+fn choose_step(span: f64, width: f32) -> f64 {
+    let s = if span > 0.0 { span } else { 1.0 };
     let w = width.max(1.0) as f64;
-    for &s in RULER_STEPS.iter() {
-        if s / d * w >= MIN_LABEL_PX as f64 {
-            return s;
+    for &step in RULER_STEPS.iter() {
+        if step / s * w >= MIN_LABEL_PX as f64 {
+            return step;
         }
     }
     RULER_STEPS[RULER_STEPS.len() - 1]
@@ -1115,56 +1758,186 @@ fn select_all_text(ui: &egui::Ui, id: egui::Id, text: &str) -> bool {
 mod tests {
     use super::*;
 
+    /// 测试用视频时长（秒）。
+    const TEST_DURATION: f64 = 20.0;
+    /// 测试用屏幕宽度（px）。
+    const TEST_SCREEN_W: f32 = 800.0;
+
+    /// 构造一个带 Alt 修饰键的滚轮事件。
+    fn wheel_event(delta: f32) -> egui::Event {
+        egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, delta),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: egui::Modifiers {
+                alt: true,
+                ..Default::default()
+            },
+        }
+    }
+
+    /// 构造一个鼠标按键事件。
+    fn pointer_button(pos: egui::Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        }
+    }
+
+    /// 驱动一帧时间轴交互，返回时间轴区域与交互结果。
+    fn run_frame(
+        ctx: &egui::Context,
+        timeline: &mut Timeline,
+        annotation: &mut Annotation,
+        events: Vec<egui::Event>,
+        interactive: bool,
+    ) -> (Rect, TimelineResponse) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(TEST_SCREEN_W, 600.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let mut area = Rect::ZERO;
+        let mut resp = TimelineResponse::default();
+        let out = ctx.run_pass(input, |ctx| {
+            ctx.root_ui(|ui| {
+                resp = timeline.show(ui, annotation, TEST_DURATION, 0.0, interactive);
+                area = ui.min_rect();
+            });
+        });
+        out.drop_without_applying_deltas();
+        (area, resp)
+    }
+
+    /// 驱动一帧时间轴交互，收集 seek 事件，并返回时间轴区域。
+    fn run_timeline_frame(
+        ctx: &egui::Context,
+        timeline: &mut Timeline,
+        annotation: &mut Annotation,
+        seeks: &mut Vec<f64>,
+        events: Vec<egui::Event>,
+    ) -> Rect {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(TEST_SCREEN_W, 600.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let mut area = Rect::ZERO;
+        let out = ctx.run_pass(input, |ctx| {
+            ctx.root_ui(|ui| {
+                let resp = timeline.show(ui, annotation, TEST_DURATION, 0.0, true);
+                if let Some(t) = resp.seek {
+                    seeks.push(t);
+                }
+                area = ui.min_rect();
+            });
+        });
+        out.drop_without_applying_deltas();
+        area
+    }
+
+    /// 测量一帧时间轴占用的高度，并返回该帧绘制的形状。
+    fn measured_shapes(
+        ctx: &egui::Context,
+        timeline: &mut Timeline,
+        annotation: &mut Annotation,
+    ) -> (f32, Vec<egui::epaint::Shape>) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(TEST_SCREEN_W, 600.0),
+            )),
+            ..Default::default()
+        };
+        let mut height = 0.0;
+        let mut out = ctx.run_pass(input, |ctx| {
+            ctx.root_ui(|ui| {
+                timeline.show(ui, annotation, TEST_DURATION, 0.0, true);
+                height = ui.min_rect().height();
+            });
+        });
+        let shapes = out.shapes.drain(..).map(|cs| cs.shape).collect();
+        out.drop_without_applying_deltas();
+        (height, shapes)
+    }
+
     #[test]
-    fn time_x_round_trip() {
-        let (left, width, duration) = (0.0f32, 800.0f32, 120.0f64);
-        for t in [0.0, 0.5, 1.0, 13.25, 60.0, 119.9, 120.0] {
-            let x = time_to_x(t, duration, left, width);
-            let back = x_to_time(x, duration, left, width);
+    fn viewport_time_x_round_trip() {
+        let view = Viewport {
+            start: 10.0,
+            end: 30.0,
+        };
+        let (left, width) = (92.0f32, 640.0f32);
+        for t in [10.0, 10.5, 15.0, 29.9, 30.0] {
+            let x = view.time_to_x(t, left, width);
+            let back = view.x_to_time(x, left, width);
             assert!((back - t).abs() < 0.01, "t={} back={}", t, back);
         }
     }
 
     #[test]
-    fn time_x_round_trip_with_offset() {
-        let (left, width, duration) = (92.0f32, 640.0f32, 3600.0f64);
-        for t in [0.0, 1.0, 599.0, 1800.0, 3600.0] {
-            let x = time_to_x(t, duration, left, width);
-            let back = x_to_time(x, duration, left, width);
+    fn viewport_full_round_trip() {
+        let view = Viewport::full(120.0);
+        let (left, width) = (92.0f32, 640.0f32);
+        assert_eq!(view.start, 0.0);
+        assert_eq!(view.end, 120.0);
+        for t in [0.0, 1.0, 59.0, 118.0, 120.0] {
+            let x = view.time_to_x(t, left, width);
+            let back = view.x_to_time(x, left, width);
             assert!((back - t).abs() < 0.01, "t={} back={}", t, back);
         }
     }
 
     #[test]
-    fn zero_duration_is_finite() {
-        let x = time_to_x(5.0, 0.0, 0.0, 100.0);
+    fn viewport_clamp_to_duration() {
+        let mut view = Viewport {
+            start: -5.0,
+            end: 500.0,
+        };
+        view.clamp_to(100.0);
+        assert_eq!(view.start, 0.0);
+        assert_eq!(view.end, 100.0);
+        let mut bad = Viewport {
+            start: 50.0,
+            end: 10.0,
+        };
+        bad.clamp_to(100.0);
+        assert!(bad.end >= bad.start, "钳制后 start 必须不大于 end");
+    }
+
+    #[test]
+    fn zero_duration_viewport_is_finite() {
+        let view = Viewport::full(0.0);
+        let x = view.time_to_x(5.0, 0.0, 100.0);
         assert!(x.is_finite());
-        let t = x_to_time(50.0, 0.0, 0.0, 100.0);
+        let t = view.x_to_time(50.0, 0.0, 100.0);
         assert!(t.is_finite());
     }
 
     #[test]
-    fn negative_duration_is_finite() {
-        let x = time_to_x(-3.0, -10.0, 10.0, 100.0);
-        assert!(x.is_finite());
-        let t = x_to_time(60.0, -10.0, 10.0, 100.0);
+    fn zero_width_viewport_is_finite() {
+        let view = Viewport::full(10.0);
+        let t = view.x_to_time(10.0, 0.0, 0.0);
         assert!(t.is_finite());
-    }
-
-    #[test]
-    fn zero_width_is_finite() {
-        let t = x_to_time(10.0, 10.0, 0.0, 0.0);
-        assert!(t.is_finite());
-        let x = time_to_x(1.0, 10.0, 0.0, 0.0);
+        let x = view.time_to_x(1.0, 0.0, 0.0);
         assert!(x.is_finite());
     }
 
     #[test]
     fn choose_step_keeps_labels_apart() {
-        for &(duration, width) in &[(60.0, 100.0), (600.0, 800.0), (3600.0, 1000.0)] {
-            let step = choose_step(duration, width);
+        for &(span, width) in &[(60.0, 100.0), (600.0, 800.0), (3600.0, 1000.0)] {
+            let step = choose_step(span, width);
             assert!(step > 0.0);
-            assert!(step / duration * width as f64 >= MIN_LABEL_PX as f64 - 0.001);
+            assert!(step / span * width as f64 >= MIN_LABEL_PX as f64 - 0.001);
         }
     }
 
@@ -1229,38 +2002,6 @@ mod tests {
         assert_eq!(buf, "clipA");
     }
 
-    /// 测试用视频时长（秒）。
-    const TEST_DURATION: f64 = 20.0;
-    /// 测试用屏幕宽度（px）。
-    const TEST_SCREEN_W: f32 = 800.0;
-
-    /// 驱动一帧时间轴交互，收集 seek 事件。
-    fn run_timeline_frame(
-        ctx: &egui::Context,
-        timeline: &mut Timeline,
-        annotation: &mut Annotation,
-        seeks: &mut Vec<f64>,
-        events: Vec<egui::Event>,
-    ) {
-        let input = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::pos2(0.0, 0.0),
-                egui::vec2(TEST_SCREEN_W, 600.0),
-            )),
-            events,
-            ..Default::default()
-        };
-        let out = ctx.run_pass(input, |ctx| {
-            ctx.root_ui(|ui| {
-                let resp = timeline.show(ui, annotation, TEST_DURATION, 0.0);
-                if let Some(t) = resp.seek {
-                    seeks.push(t);
-                }
-            });
-        });
-        out.drop_without_applying_deltas();
-    }
-
     #[test]
     fn dragging_playhead_throttles_seeks_and_lands_on_final_position() {
         let ctx = egui::Context::default();
@@ -1274,7 +2015,7 @@ mod tests {
         let end_x = 400.0;
 
         // 按下播放头。
-        run_timeline_frame(
+        let area = run_timeline_frame(
             &ctx,
             &mut timeline,
             &mut annotation,
@@ -1315,37 +2056,15 @@ mod tests {
 
         // 10 次移动只应产生"按下"与"松开"两次 seek。
         assert_eq!(seeks.len(), 2, "拖动期间的 seek 未被节流: {seeks:?}");
-        let expected = x_to_time(end_x, TEST_DURATION, NAME_COL_W, TEST_SCREEN_W - NAME_COL_W);
+        let layout = timeline.build_layout(area, &Metrics::of(1));
+        let expected = timeline
+            .view
+            .x_to_time(end_x, layout.track.left(), layout.track.width());
         let landed = seeks.last().copied().unwrap_or_default();
         assert!(
             (landed - expected).abs() < 0.05,
             "落点不准：实际 {landed:.3}s，期望 {expected:.3}s"
         );
-    }
-
-    /// 测量一帧时间轴占用的高度，并返回该帧绘制的形状。
-    fn measured_shapes(
-        ctx: &egui::Context,
-        timeline: &mut Timeline,
-        annotation: &mut Annotation,
-    ) -> (f32, Vec<egui::epaint::Shape>) {
-        let input = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::pos2(0.0, 0.0),
-                egui::vec2(TEST_SCREEN_W, 600.0),
-            )),
-            ..Default::default()
-        };
-        let mut height = 0.0;
-        let mut out = ctx.run_pass(input, |ctx| {
-            ctx.root_ui(|ui| {
-                timeline.show(ui, annotation, TEST_DURATION, 0.0);
-                height = ui.min_rect().height();
-            });
-        });
-        let shapes = out.shapes.drain(..).map(|cs| cs.shape).collect();
-        out.drop_without_applying_deltas();
-        (height, shapes)
     }
 
     #[test]
@@ -1414,6 +2133,15 @@ mod tests {
             assert!(
                 layout.btn.top() >= layout.lanes.bottom() - 0.01,
                 "按钮行压住车道行：{layout:?}"
+            );
+            // 横向滚动条位于按钮行内、轨道宽度范围，不与纵向滚动条重叠。
+            assert!(
+                layout.hscroll.top() >= layout.lanes.bottom() - 0.01,
+                "横向滚动条压住车道区：{layout:?}"
+            );
+            assert!(
+                layout.hscroll.right() <= layout.track.right() + 0.01,
+                "横向滚动条越过轨道右边界：{layout:?}"
             );
         }
     }
@@ -1508,14 +2236,17 @@ mod tests {
         );
 
         // 拖动时预览终点应实时跟随鼠标。
-        run_timeline_frame(
+        let area = run_timeline_frame(
             &ctx,
             &mut timeline,
             &mut annotation,
             &mut seeks,
             vec![egui::Event::PointerMoved(egui::pos2(x1, y))],
         );
-        let expected = x_to_time(x1, TEST_DURATION, NAME_COL_W, TEST_SCREEN_W - NAME_COL_W);
+        let layout = timeline.build_layout(area, &Metrics::of(1));
+        let expected = timeline
+            .view
+            .x_to_time(x1, layout.track.left(), layout.track.width());
         assert!(
             (timeline.preview_end - expected).abs() < 0.05,
             "预览终点未跟随：实际 {:.3}s，期望 {expected:.3}s",
@@ -1584,6 +2315,450 @@ mod tests {
         assert!(
             !matches!(timeline.drag, Drag::Create { .. }),
             "点击滚动条不应触发新建区间"
+        );
+    }
+
+    #[test]
+    fn alt_wheel_zooms_in_only_over_timeline_area() {
+        // 指针在标注区域内：alt+滚轮放大。
+        let ctx = egui::Context::default();
+        let mut timeline = Timeline::new();
+        let mut annotation = Annotation::new();
+        for _ in 0..40 {
+            annotation.add_lane();
+        }
+        let (area, _) = run_frame(&ctx, &mut timeline, &mut annotation, Vec::new(), true);
+        let inside = egui::pos2(area.center().x, area.top() + 5.0);
+        let zoom_before = timeline.zoom;
+        let scroll_before = timeline.scroll_y;
+        run_frame(
+            &ctx,
+            &mut timeline,
+            &mut annotation,
+            vec![
+                egui::Event::ModifiersChanged(egui::Modifiers {
+                    alt: true,
+                    ..Default::default()
+                }),
+                egui::Event::PointerMoved(inside),
+                wheel_event(1.0),
+            ],
+            true,
+        );
+        assert!(
+            timeline.zoom > zoom_before,
+            "标注区域上方的 alt+滚轮未放大：zoom={}",
+            timeline.zoom
+        );
+        assert!(
+            timeline.view.span() < TEST_DURATION,
+            "放大后可见跨度应小于总时长：{}",
+            timeline.view.span()
+        );
+        assert_eq!(
+            timeline.scroll_y, scroll_before,
+            "alt+滚轮不应同时触发纵向滚动"
+        );
+
+        // 指针在标注区域外：alt+滚轮无效。
+        let ctx2 = egui::Context::default();
+        let mut timeline2 = Timeline::new();
+        let mut annotation2 = Annotation::new();
+        annotation2.add_lane();
+        let (area2, _) = run_frame(&ctx2, &mut timeline2, &mut annotation2, Vec::new(), true);
+        let outside = egui::pos2(area2.center().x, area2.bottom() + 50.0);
+        run_frame(
+            &ctx2,
+            &mut timeline2,
+            &mut annotation2,
+            vec![
+                egui::Event::ModifiersChanged(egui::Modifiers {
+                    alt: true,
+                    ..Default::default()
+                }),
+                egui::Event::PointerMoved(outside),
+                wheel_event(1.0),
+            ],
+            true,
+        );
+        assert_eq!(
+            timeline2.zoom, 1.0,
+            "指针不在标注区域时 alt+滚轮不应缩放"
+        );
+    }
+
+    #[test]
+    fn zoom_never_below_one_and_span_never_exceeds_duration() {
+        let ctx = egui::Context::default();
+        let mut timeline = Timeline::new();
+        let mut annotation = Annotation::new();
+        annotation.add_lane();
+        let (area, _) = run_frame(&ctx, &mut timeline, &mut annotation, Vec::new(), true);
+        let inside = egui::pos2(area.center().x, area.top() + 5.0);
+        // 连续缩小：zoom 不得小于 1.0，可见跨度不得大于总时长。
+        for _ in 0..12 {
+            run_frame(
+                &ctx,
+                &mut timeline,
+                &mut annotation,
+                vec![
+                    egui::Event::ModifiersChanged(egui::Modifiers {
+                        alt: true,
+                        ..Default::default()
+                    }),
+                    egui::Event::PointerMoved(inside),
+                    wheel_event(-1.0),
+                ],
+                true,
+            );
+            assert!(timeline.zoom >= 1.0, "zoom 小于下限：{}", timeline.zoom);
+            assert!(
+                timeline.view.span() <= TEST_DURATION + f64::EPSILON,
+                "可见跨度超过总时长：{}",
+                timeline.view.span()
+            );
+        }
+        assert_eq!(timeline.zoom, 1.0, "缩放应停在下限 1.0");
+        assert_eq!(timeline.view.span(), TEST_DURATION, "zoom=1 时应覆盖整段时长");
+    }
+
+    #[test]
+    fn hscroll_thumb_maps_viewport_to_pixels() {
+        let track = Rect::from_min_size(pos2(92.0, 500.0), Vec2::new(700.0, 24.0));
+        let duration = 100.0;
+        let view = Viewport {
+            start: 25.0,
+            end: 50.0,
+        };
+        let thumb = hscroll_thumb(track, &view, duration);
+        // 滑块左边距 = 视口起点 / 总时长 * 轨道宽。
+        assert!(
+            (thumb.left() - (track.left() + 0.25 * track.width())).abs() < 0.01,
+            "滑块左边距错误：{:?}",
+            thumb
+        );
+        // 滑块宽度 = 可见跨度 / 总时长 * 轨道宽。
+        assert!(
+            (thumb.width() - 0.25 * track.width()).abs() < 0.01,
+            "滑块宽度错误：{:?}",
+            thumb
+        );
+        // 反向换算：滑块左边缘对应视口起点。
+        let start = hscroll_start_at(track, thumb.left(), duration);
+        assert!((start - 25.0).abs() < 0.01, "反向换算错误：{}", start);
+    }
+
+    #[test]
+    fn clicking_blank_lane_clears_selection() {
+        let ctx = egui::Context::default();
+        let mut timeline = Timeline::new();
+        let mut annotation = Annotation::new();
+        annotation.add_lane();
+        annotation.add_interval(0, 2.0, 4.0, 0.1).expect("新建区间失败");
+        // 先选中该区间。
+        timeline.selection = Some((0, 0));
+        assert_eq!(timeline.selected(), Some((0, 0)));
+
+        let (area, _) = run_frame(&ctx, &mut timeline, &mut annotation, Vec::new(), true);
+        let layout = timeline.build_layout(area, &Metrics::of(1));
+        // 点击远离已有区间的空白处。
+        let y = layout.lanes.top() + LANE_H * 0.5;
+        let x = layout.track.right() - 20.0;
+        run_frame(
+            &ctx,
+            &mut timeline,
+            &mut annotation,
+            vec![pointer_button(egui::pos2(x, y), true)],
+            true,
+        );
+        assert_eq!(
+            timeline.selected(),
+            None,
+            "点击车道行空白处应取消之前选中的时间区域"
+        );
+    }
+
+    #[test]
+    fn clicking_lane_name_column_clears_selection() {
+        let ctx = egui::Context::default();
+        let mut timeline = Timeline::new();
+        let mut annotation = Annotation::new();
+        annotation.add_lane();
+        annotation.add_interval(0, 2.0, 4.0, 0.1).expect("新建区间失败");
+        timeline.selection = Some((0, 0));
+
+        let (area, _) = run_frame(&ctx, &mut timeline, &mut annotation, Vec::new(), true);
+        let layout = timeline.build_layout(area, &Metrics::of(1));
+        // 点击车道名列（左侧名字区域）。
+        let cell = lane_name_cell(&layout, 0);
+        let pos = egui::pos2(cell.left() + 10.0, cell.center().y);
+        run_frame(
+            &ctx,
+            &mut timeline,
+            &mut annotation,
+            vec![pointer_button(pos, true)],
+            true,
+        );
+        run_frame(
+            &ctx,
+            &mut timeline,
+            &mut annotation,
+            vec![pointer_button(pos, false)],
+            true,
+        );
+        assert_eq!(
+            timeline.selected(),
+            None,
+            "点击车道名列应取消之前选中的时间区域"
+        );
+    }
+
+    #[test]
+    fn selected_block_is_larger_than_unselected() {
+        let row = Rect::from_min_size(pos2(0.0, RULER_H), Vec2::new(700.0, LANE_H));
+        let plain = block_rect_for(100.0, 200.0, row, false);
+        let selected = block_rect_for(100.0, 200.0, row, true);
+        assert!(
+            selected.width() > plain.width(),
+            "选中的块应更宽：{} vs {}",
+            selected.width(),
+            plain.width()
+        );
+        assert!(
+            selected.height() > plain.height(),
+            "选中的块应更高：{} vs {}",
+            selected.height(),
+            plain.height()
+        );
+        // 不得压到相邻车道行。
+        assert!(selected.top() >= row.top(), "选中的块越过车道行上边界");
+        assert!(selected.bottom() <= row.bottom(), "选中的块越过车道行下边界");
+    }
+
+    #[test]
+    fn readout_x_stays_inside_track() {
+        let track = Rect::from_min_size(pos2(92.0, RULER_H), Vec2::new(300.0, 200.0));
+        let block = Rect::from_min_size(pos2(280.0, 40.0), Vec2::new(80.0, 20.0));
+        let text_w = 120.0;
+        let x = readout_x(block, track, text_w);
+        assert!(x >= track.left(), "读数越出轨道左边界：{}", x);
+        assert!(
+            x + text_w <= track.right() + 0.01,
+            "读数越出轨道右边界：{}",
+            x + text_w
+        );
+        // 文本比轨道还宽：贴轨道左边缘。
+        let wide = readout_x(block, track, track.width() * 2.0);
+        assert_eq!(wide, track.left(), "超宽读数应贴轨道左边缘");
+    }
+
+    #[test]
+    fn clicking_node_mark_seeks_to_node_time() {
+        let ctx = egui::Context::default();
+        let mut timeline = Timeline::new();
+        let mut annotation = Annotation::new();
+        annotation.add_lane();
+        timeline.add_node(5.0);
+        assert_eq!(timeline.nodes(), &[5.0]);
+
+        let (area, _) = run_frame(&ctx, &mut timeline, &mut annotation, Vec::new(), true);
+        let layout = timeline.build_layout(area, &Metrics::of(1));
+        let x = timeline
+            .view
+            .time_to_x(5.0, layout.track.left(), layout.track.width());
+        let y = layout.ruler.top() + NODE_MARK_TOP + NODE_MARK_H * 0.5;
+        let (_, resp) = run_frame(
+            &ctx,
+            &mut timeline,
+            &mut annotation,
+            vec![pointer_button(egui::pos2(x, y), true)],
+            true,
+        );
+        assert_eq!(resp.seek, Some(5.0), "点击节点记号应跳转到该节点");
+        assert!(resp.pause_after_seek, "节点跳转应先暂停");
+        assert!(
+            !matches!(timeline.drag, Drag::Seek),
+            "点击节点记号不应进入播放头拖拽状态"
+        );
+    }
+
+    #[test]
+    fn nodes_are_sorted_and_clearable() {
+        let mut timeline = Timeline::new();
+        timeline.add_node(8.0);
+        timeline.add_node(3.0);
+        timeline.add_node(5.0);
+        assert_eq!(timeline.nodes(), &[3.0, 5.0, 8.0]);
+        timeline.clear_nodes();
+        assert!(timeline.nodes().is_empty());
+    }
+
+    #[test]
+    fn not_interactive_disables_seek_and_add_lane() {
+        let ctx = egui::Context::default();
+        let mut timeline = Timeline::new();
+        let mut annotation = Annotation::new();
+        let lanes_before = annotation.lanes.len();
+        let (area, _) = run_frame(&ctx, &mut timeline, &mut annotation, Vec::new(), false);
+        let layout = timeline.build_layout(area, &Metrics::of(lanes_before));
+
+        // 拖动标尺不产生 seek。
+        let x = layout.track.left() + 100.0;
+        let y = layout.ruler.top() + 5.0;
+        let (_, resp) = run_frame(
+            &ctx,
+            &mut timeline,
+            &mut annotation,
+            vec![pointer_button(egui::pos2(x, y), true)],
+            false,
+        );
+        assert!(resp.seek.is_none(), "未载入视频时拖动标尺不应产生 seek");
+
+        // 点击 "+" 不新增车道。
+        let bx = layout.btn.left() + NAME_COL_W * 0.5;
+        let by = layout.btn.top() + BTN_H * 0.5;
+        let (_, resp2) = run_frame(
+            &ctx,
+            &mut timeline,
+            &mut annotation,
+            vec![pointer_button(egui::pos2(bx, by), true)],
+            false,
+        );
+        assert!(!resp2.lane_added, "未载入视频时不应新增车道");
+        assert_eq!(annotation.lanes.len(), lanes_before, "车道数量发生了变化");
+    }
+
+    #[test]
+    fn new_interval_is_clamped_against_existing_interval() {
+        let ctx = egui::Context::default();
+        let mut timeline = Timeline::new();
+        let mut annotation = Annotation::new();
+        annotation.add_lane();
+        // 已有 [10s, 20s]。
+        annotation.add_interval(0, 10.0, 20.0, 0.1).expect("新建区间失败");
+
+        let (area, _) = run_frame(&ctx, &mut timeline, &mut annotation, Vec::new(), true);
+        let layout = timeline.build_layout(area, &Metrics::of(1));
+        let left = layout.track.left();
+        let width = layout.track.width();
+        // 从 5s 拖到 15s：终点应被已有区域钳制到 10s。
+        let x0 = timeline.view.time_to_x(5.0, left, width);
+        let x1 = timeline.view.time_to_x(15.0, left, width);
+        let y = layout.lanes.top() + LANE_H * 0.5;
+
+        run_frame(
+            &ctx,
+            &mut timeline,
+            &mut annotation,
+            vec![pointer_button(egui::pos2(x0, y), true)],
+            true,
+        );
+        run_frame(
+            &ctx,
+            &mut timeline,
+            &mut annotation,
+            vec![egui::Event::PointerMoved(egui::pos2(x1, y))],
+            true,
+        );
+        // 拖动过程中的预览应显示钳制后的范围。
+        assert!(
+            (timeline.preview_range.1 - 10.0).abs() < 0.05,
+            "预览终点未钳制到 10s：{:?}",
+            timeline.preview_range
+        );
+        run_frame(
+            &ctx,
+            &mut timeline,
+            &mut annotation,
+            vec![pointer_button(egui::pos2(x1, y), false)],
+            true,
+        );
+        assert_eq!(annotation.lanes[0].intervals.len(), 2, "应新建一个区间");
+        let created = annotation.lanes[0].intervals[0];
+        assert!(
+            (created.start - 5.0).abs() < 0.05 && (created.end - 10.0).abs() < 0.05,
+            "新建区间未被钳制：{created:?}"
+        );
+    }
+
+    #[test]
+    fn resized_interval_keeps_minimum_length() {
+        let ctx = egui::Context::default();
+        let mut timeline = Timeline::new();
+        let mut annotation = Annotation::new();
+        annotation.add_lane();
+        annotation.add_interval(0, 5.0, 10.0, 0.5).expect("新建区间失败");
+
+        let (area, _) = run_frame(&ctx, &mut timeline, &mut annotation, Vec::new(), true);
+        let layout = timeline.build_layout(area, &Metrics::of(1));
+        let left = layout.track.left();
+        let width = layout.track.width();
+        let y = layout.lanes.top() + LANE_H * 0.5;
+        // 拖动区间左边缘到起点附近：长度不能被拖成 0。
+        let x_edge = timeline.view.time_to_x(5.0, left, width);
+        let x_target = timeline.view.time_to_x(10.0, left, width);
+
+        run_frame(
+            &ctx,
+            &mut timeline,
+            &mut annotation,
+            vec![pointer_button(egui::pos2(x_edge, y), true)],
+            true,
+        );
+        run_frame(
+            &ctx,
+            &mut timeline,
+            &mut annotation,
+            vec![egui::Event::PointerMoved(egui::pos2(x_target, y))],
+            true,
+        );
+        let iv = annotation.lanes[0].intervals[0];
+        let min_len = min_interval_len(TEST_DURATION);
+        assert!(
+            iv.end - iv.start >= min_len - 1e-9,
+            "区间被拖成了零长度：{iv:?}（最小 {min_len}）"
+        );
+    }
+
+    #[test]
+    fn dragging_edge_marks_document_changed() {
+        let ctx = egui::Context::default();
+        let mut timeline = Timeline::new();
+        let mut annotation = Annotation::new();
+        annotation.add_lane();
+        annotation
+            .add_interval(0, 0.0, 10.0, min_interval_len(TEST_DURATION))
+            .expect("新建区间失败");
+
+        let (area, _) = run_frame(&ctx, &mut timeline, &mut annotation, Vec::new(), true);
+        let layout = timeline.build_layout(area, &Metrics::of(1));
+        let left = layout.track.left();
+        let width = layout.track.width();
+        let y = layout.lanes.top() + LANE_H * 0.5;
+        let x_edge = timeline.view.time_to_x(10.0, left, width);
+        let x_target = timeline.view.time_to_x(8.0, left, width);
+
+        // 按下右边缘。
+        run_frame(
+            &ctx,
+            &mut timeline,
+            &mut annotation,
+            vec![pointer_button(egui::pos2(x_edge, y), true)],
+            true,
+        );
+        // 拖动：必须置上 changed，否则未保存标记会漏掉这次改动。
+        let (_, resp) = run_frame(
+            &ctx,
+            &mut timeline,
+            &mut annotation,
+            vec![egui::Event::PointerMoved(egui::pos2(x_target, y))],
+            true,
+        );
+        assert!(resp.changed, "拖动区间边缘后没有标记文档已修改");
+        let iv = annotation.lanes[0].intervals[0];
+        assert!(
+            iv.end < 10.0,
+            "区间右边缘没有被拖动：{iv:?}"
         );
     }
 }

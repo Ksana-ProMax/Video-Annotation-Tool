@@ -19,6 +19,8 @@ eframe = "0.37"
 egui = "0.37"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# 标注文件格式：YAML（比纯文本可读性好，且便于人工编辑）
+serde_yaml = "0.8"
 log = "0.4"
 env_logger = "0.11"
 anyhow = "1"
