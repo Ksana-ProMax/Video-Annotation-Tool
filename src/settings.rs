@@ -69,14 +69,36 @@ impl DisplayPreset {
     }
 }
 
+/// 吸附距离默认值（px）：绘制时间区域时靠近播放指针/节点记号即自动吸附。
+pub const SNAP_DISTANCE_PX_DEFAULT: u32 = 10;
+/// 吸附距离可调范围（px）。
+pub const SNAP_DISTANCE_PX_RANGE: (u32, u32) = (0, 50);
+
+/// 吸附距离（px），钳制到可调范围内；0 表示关闭吸附。
+pub fn clamp_snap_distance_px(v: u32) -> u32 {
+    v.clamp(SNAP_DISTANCE_PX_RANGE.0, SNAP_DISTANCE_PX_RANGE.1)
+}
+
 /// 用户配置。
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     /// 显示档位。
     pub display_preset: DisplayPreset,
     /// ffmpeg 可执行文件路径，空表示自动解析。
     pub ffmpeg_path: String,
+    /// 吸附距离（px）：绘制时间区域时吸附到播放指针/节点记号的像素半径。
+    pub snap_distance_px: u32,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            display_preset: DisplayPreset::default(),
+            ffmpeg_path: String::new(),
+            snap_distance_px: SNAP_DISTANCE_PX_DEFAULT,
+        }
+    }
 }
 
 impl Settings {
@@ -189,6 +211,7 @@ mod tests {
         let want = Settings {
             display_preset: DisplayPreset::P1080,
             ffmpeg_path: "/opt/ffmpeg/ffmpeg".to_string(),
+            snap_distance_px: 12,
         };
         want.save_to(&path).expect("保存设置失败");
         let got = Settings::load_from(&path);
@@ -206,6 +229,7 @@ mod tests {
         assert_eq!(got.display_preset, DisplayPreset::default_preset());
         assert_eq!(got.display_preset, DisplayPreset::P480);
         assert!(got.ffmpeg_path.is_empty());
+        assert_eq!(got.snap_distance_px, SNAP_DISTANCE_PX_DEFAULT);
         fs::remove_dir_all(&dir).expect("清理临时目录失败");
     }
 
@@ -224,5 +248,24 @@ mod tests {
         let back: DisplayPreset = serde_json::from_str("\"full\"").expect("反序列化失败");
         assert_eq!(back, DisplayPreset::Full);
         assert_eq!(DisplayPreset::Full.short_side(), None);
+    }
+
+    #[test]
+    fn old_config_without_snap_distance_uses_default() {
+        let dir = temp_dir("oldsnap");
+        let path = dir.join("settings.json");
+        // 旧版本配置里没有 snap_distance_px，读取时必须回退默认值而不是失败。
+        fs::write(&path, r#"{"display_preset":"720p","ffmpeg_path":""}"#).expect("写入旧配置失败");
+        let got = Settings::load_from(&path);
+        assert_eq!(got.display_preset, DisplayPreset::P720);
+        assert_eq!(got.snap_distance_px, SNAP_DISTANCE_PX_DEFAULT);
+        fs::remove_dir_all(&dir).expect("清理临时目录失败");
+    }
+
+    #[test]
+    fn snap_distance_is_clamped_to_range() {
+        assert_eq!(clamp_snap_distance_px(0), 0);
+        assert_eq!(clamp_snap_distance_px(12), 12);
+        assert_eq!(clamp_snap_distance_px(999), SNAP_DISTANCE_PX_RANGE.1);
     }
 }

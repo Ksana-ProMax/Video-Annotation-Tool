@@ -12,7 +12,10 @@ use egui::{
 use crate::annotation::{min_interval_len, Annotation, Interval};
 use crate::ffmpeg;
 use crate::player::{Player, RgbFrame};
-use crate::settings::{DisplayPreset, Settings};
+use crate::settings::{
+    clamp_snap_distance_px, DisplayPreset, Settings, SNAP_DISTANCE_PX_DEFAULT,
+    SNAP_DISTANCE_PX_RANGE,
+};
 use crate::timeline::{Timeline, TimelineResponse};
 
 /// 可识别的视频扩展名（小写，不含点）。
@@ -41,8 +44,10 @@ const CJK_FONT_NAME: &str = "cjk";
 
 /// 应用主状态：播放器、标注、时间轴与各窗口状态。
 pub struct VideoAnnotatorApp {
-    /// 用户设置（显示档位、ffmpeg 路径）。
+    /// 用户设置（显示档位、ffmpeg 路径、吸附距离）。
     settings: Settings,
+    /// 吸附模式开关：开启后绘制时间区域时自动吸附到播放指针与节点记号。
+    snap_enabled: bool,
     /// 播放引擎。
     player: Player,
     /// 标注文档。
@@ -85,11 +90,13 @@ impl VideoAnnotatorApp {
             open: false,
             preset: settings.display_preset,
             ffmpeg_path: settings.ffmpeg_path.clone(),
+            snap_distance_px: settings.snap_distance_px,
         };
         // 标注区域不再可拖动上边缘：高度只由内容决定，避免视频区出现挪动黑块。
         log::info!("标注区域固定为内容高度（不可拖动上边缘），视频区域不再被整体挪动");
         Self {
             settings,
+            snap_enabled: false,
             player: Player::new(),
             annotation: Annotation::new(),
             timeline: Timeline::new(),
@@ -149,10 +156,7 @@ impl VideoAnnotatorApp {
                 let current = self.video_path.clone().unwrap();
                 let note = self.load_annotation_for(&current);
                 self.dirty = false;
-                self.status = format!(
-                    "已打开 {}{note}",
-                    file_name_of(self.video_path.as_deref())
-                );
+                self.status = format!("已打开 {}{note}", file_name_of(self.video_path.as_deref()));
                 // 取一帧显示首帧，保持暂停，由用户自行按播放。
                 match self.player.preroll() {
                     Some(frame) => {
@@ -200,7 +204,8 @@ impl VideoAnnotatorApp {
                         loaded = Some(ann);
                     }
                     Err(e) => {
-                        self.error = Some(format!("解析标注文件失败（{}）：{e}", yaml_path.display()));
+                        self.error =
+                            Some(format!("解析标注文件失败（{}）：{e}", yaml_path.display()));
                         log::error!("解析 YAML 标注失败 {}: {e}", yaml_path.display());
                     }
                 },
@@ -222,12 +227,18 @@ impl VideoAnnotatorApp {
                         loaded = Some(ann);
                     }
                     Err(e) => {
-                        self.error = Some(format!("解析旧版标注失败（{}）：{e}", legacy_path.display()));
+                        self.error = Some(format!(
+                            "解析旧版标注失败（{}）：{e}",
+                            legacy_path.display()
+                        ));
                         log::error!("解析旧版 .txt 标注失败 {}: {e}", legacy_path.display());
                     }
                 },
                 Err(e) => {
-                    self.error = Some(format!("读取标注文件失败（{}）：{e}", legacy_path.display()));
+                    self.error = Some(format!(
+                        "读取标注文件失败（{}）：{e}",
+                        legacy_path.display()
+                    ));
                     log::error!("读取旧版标注文件失败 {}: {e}", legacy_path.display());
                 }
             }
@@ -329,16 +340,19 @@ impl VideoAnnotatorApp {
         let old_preset = self.settings.display_preset;
         let new_preset = self.settings_ui.preset;
         let new_ffmpeg = self.settings_ui.ffmpeg_path.trim().to_string();
+        let new_snap = clamp_snap_distance_px(self.settings_ui.snap_distance_px);
 
         self.settings.display_preset = new_preset;
         self.settings.ffmpeg_path = new_ffmpeg.clone();
+        self.settings.snap_distance_px = new_snap;
         match self.settings.save() {
             Ok(()) => {
                 self.status = "设置已保存".to_string();
                 log::info!(
-                    "设置已更新：档位 {}，ffmpeg 路径 {:?}",
+                    "设置已更新：档位 {}，ffmpeg 路径 {:?}，吸附距离 {}px",
                     new_preset.label(),
-                    new_ffmpeg
+                    new_ffmpeg,
+                    new_snap
                 );
             }
             Err(e) => {
@@ -452,18 +466,22 @@ impl VideoAnnotatorApp {
             return;
         }
         let min_len = min_interval_len(self.player.duration());
-        if self.annotation.split_interval(lane, index, position, min_len) {
+        if self
+            .annotation
+            .split_interval(lane, index, position, min_len)
+        {
             self.dirty = true;
             self.status = format!("已在 {:.3}s 拆分选中区间", position);
             // 拆分后第一段仍占原下标，选中项继续指向它。
-            log::info!(
-                "已拆分车道 #{} 区间 #{}，选中项仍指向第一段",
-                lane,
-                index
-            );
+            log::info!("已拆分车道 #{} 区间 #{}，选中项仍指向第一段", lane, index);
         } else {
             self.status = "拆分失败：区间过短或位置不合适".to_string();
-            log::warn!("拆分失败：车道 #{} 区间 #{} 在 {:.3}s", lane, index, position);
+            log::warn!(
+                "拆分失败：车道 #{} 区间 #{} 在 {:.3}s",
+                lane,
+                index,
+                position
+            );
         }
     }
 
@@ -509,18 +527,25 @@ impl VideoAnnotatorApp {
             return;
         }
 
-        // 暂停状态：seek / 换档位之后需要把新位置的画面取回来，
+        // 暂停状态：seek 之后需要把新位置的画面取回来，
         // 否则画面停留在旧位置（或旧档位的旧纹理）。
         if self.frame_pending {
-            match self.player.poll_frame() {
-                Some(frame) => {
+            match self.player.poll_scrub_frame() {
+                Some((generation, frame)) => {
                     self.update_texture(ctx, &frame);
-                    self.frame_pending = false;
-                    self.frame_wait_start = None;
-                    log::info!(
-                        "seek 后画面已刷新 position={:.3}",
-                        self.player.position()
-                    );
+                    if generation == self.player.latest_scrub_generation() {
+                        // 画面已经跟到指针所在的位置。
+                        self.frame_pending = false;
+                        self.frame_wait_start = None;
+                        log::info!("seek 后画面已刷新 position={:.3}", self.player.position());
+                    } else {
+                        // 还没跟到最新位置：先把这一帧显示出来，继续等更新的。
+                        log::info!(
+                            "画面已刷新但仍落后于指针，继续等待 position={:.3}",
+                            self.player.position()
+                        );
+                        ctx.request_repaint();
+                    }
                 }
                 None => {
                     let waited = self
@@ -563,6 +588,7 @@ impl VideoAnnotatorApp {
                     self.settings_ui.open = true;
                     self.settings_ui.preset = self.settings.display_preset;
                     self.settings_ui.ffmpeg_path = self.settings.ffmpeg_path.clone();
+                    self.settings_ui.snap_distance_px = self.settings.snap_distance_px;
                     ui.close();
                 }
             });
@@ -673,7 +699,13 @@ impl VideoAnnotatorApp {
         }
     }
 
-    /// 绘制控制条：播放/暂停、倍速、节点、拆分、时间显示。
+    /// 把吸附开关与半径同步给时间轴（每帧调用）。
+    fn sync_snap(&mut self) {
+        self.timeline
+            .set_snap(self.snap_enabled, self.settings.snap_distance_px as f32);
+    }
+
+    /// 绘制控制条：播放/暂停、倍速、节点、拆分、吸附、时间显示。
     fn control_bar(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             let playing = self.player.is_playing();
@@ -704,22 +736,36 @@ impl VideoAnnotatorApp {
                 log::info!("倍速由 {:.0}x 切换为 {:.0}x", speed, next);
             }
             if ui
-                .add_sized(
-                    [CONTROL_BTN_W, CONTROL_BTN_H],
-                    egui::Button::new("节点"),
-                )
+                .add_sized([CONTROL_BTN_W, CONTROL_BTN_H], egui::Button::new("节点"))
                 .clicked()
             {
                 self.add_node_mark();
             }
             if ui
-                .add_sized(
-                    [CONTROL_BTN_W, CONTROL_BTN_H],
-                    egui::Button::new("拆分"),
-                )
+                .add_sized([CONTROL_BTN_W, CONTROL_BTN_H], egui::Button::new("拆分"))
                 .clicked()
             {
                 self.split_selected_interval();
+            }
+            // 吸附开关：开启后绘制时间区域时自动对齐到播放指针与节点记号。
+            let resp = ui
+                .add_sized(
+                    [CONTROL_BTN_W, CONTROL_BTN_H],
+                    egui::Button::selectable(self.snap_enabled, "吸附"),
+                )
+                .on_hover_text("开启后：绘制时间区域时，靠近播放指针或节点记号会自动吸附");
+            if resp.clicked() {
+                self.snap_enabled = !self.snap_enabled;
+                self.status = if self.snap_enabled {
+                    format!("吸附已开启（半径 {}px）", self.settings.snap_distance_px)
+                } else {
+                    "吸附已关闭".to_string()
+                };
+                log::info!(
+                    "吸附开关切换为 {}（半径 {}px）",
+                    if self.snap_enabled { "开" } else { "关" },
+                    self.settings.snap_distance_px
+                );
             }
             if !self.status.is_empty() {
                 ui.label(egui::RichText::new(&self.status).small().weak());
@@ -824,7 +870,8 @@ impl VideoAnnotatorApp {
                 StrokeKind::Inside,
             );
         } else if response.hovered() {
-            ui.painter().rect_filled(rect, 3.0, vis.widgets.hovered.bg_fill);
+            ui.painter()
+                .rect_filled(rect, 3.0, vis.widgets.hovered.bg_fill);
         }
         let text_color = if selected {
             vis.selection.stroke.color
@@ -885,6 +932,22 @@ impl VideoAnnotatorApp {
                 );
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
+                    ui.label("吸附距离");
+                    let mut distance = self.settings_ui.snap_distance_px as f32;
+                    let resp = ui.add(
+                        egui::DragValue::new(&mut distance)
+                            .range(
+                                SNAP_DISTANCE_PX_RANGE.0 as f32..=SNAP_DISTANCE_PX_RANGE.1 as f32,
+                            )
+                            .suffix(" px"),
+                    );
+                    if resp.changed() {
+                        self.settings_ui.snap_distance_px = distance.round() as u32;
+                    }
+                });
+                ui.label("绘制时间区域时靠近播放指针/节点记号的吸附范围（0 表示不吸附）");
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
                     if ui.button("确定").clicked() {
                         self.apply_settings();
                         self.settings_ui.open = false;
@@ -895,6 +958,7 @@ impl VideoAnnotatorApp {
                     if ui.button("恢复默认").clicked() {
                         self.settings_ui.preset = DisplayPreset::default_preset();
                         self.settings_ui.ffmpeg_path.clear();
+                        self.settings_ui.snap_distance_px = SNAP_DISTANCE_PX_DEFAULT;
                     }
                 });
             });
@@ -946,6 +1010,8 @@ impl eframe::App for VideoAnnotatorApp {
             .show(ui, |ui| {
                 // 未载入视频时禁用时间轴交互，避免无意义的 seek 与建车道。
                 let interactive = self.video_path.is_some();
+                // 把吸附开关与半径推给时间轴：吸附只在绘制时间区域时生效。
+                self.sync_snap();
                 let response =
                     self.timeline
                         .show(ui, &mut self.annotation, duration, position, interactive);
@@ -963,6 +1029,12 @@ impl eframe::App for VideoAnnotatorApp {
         self.file_browser_window(&ctx);
         self.settings_window(&ctx);
         self.overwrite_dialog(&ctx);
+
+        // 时间轴在本帧之后才可能触发 seek：此时还没有等到新画面，
+        // 必须主动要一次重绘，否则界面会停在旧画面不再刷新。
+        if self.frame_pending {
+            ctx.request_repaint();
+        }
     }
 }
 
@@ -1080,6 +1152,8 @@ struct SettingsUi {
     preset: DisplayPreset,
     /// 待填 ffmpeg 路径。
     ffmpeg_path: String,
+    /// 待填吸附距离（px）。
+    snap_distance_px: u32,
 }
 
 /// 秒 → `HH:MM:SS`。
@@ -1345,9 +1419,9 @@ mod tests {
 
         let (_, shapes, selection_fill) =
             run_browser_frame(&ctx, &mut app, egui::vec2(600.0, 800.0));
-        let highlighted = shapes.iter().any(|shape| {
-            matches!(shape, egui::epaint::Shape::Rect(r) if r.fill == selection_fill)
-        });
+        let highlighted = shapes
+            .iter()
+            .any(|shape| matches!(shape, egui::epaint::Shape::Rect(r) if r.fill == selection_fill));
         assert!(highlighted, "选中的文件没有加亮显示");
     }
 
@@ -1456,11 +1530,8 @@ mod tests {
         let dir = TempDir::new("load_yaml");
         let video = dir.join("clip.mp4");
         let ann = sample_annotation();
-        fs::write(
-            annotation_path(&video),
-            ann.to_yaml("clip").as_bytes(),
-        )
-        .expect("应当能写入标注文件");
+        fs::write(annotation_path(&video), ann.to_yaml("clip").as_bytes())
+            .expect("应当能写入标注文件");
 
         let mut app = test_app();
         let note = app.load_annotation_for(&video);
@@ -1557,7 +1628,8 @@ mod tests {
         let video = dir.join("clip.mp4");
         assert!(make_test_video(&ffmpeg, &video), "ffmpeg 生成测试视频失败");
         let ann = sample_annotation();
-        fs::write(annotation_path(&video), ann.to_yaml("clip").as_bytes()).expect("应当能写入标注文件");
+        fs::write(annotation_path(&video), ann.to_yaml("clip").as_bytes())
+            .expect("应当能写入标注文件");
 
         let ctx = egui::Context::default();
         let mut app = test_app();
@@ -1587,5 +1659,107 @@ mod tests {
         let image =
             ColorImage::from_rgb([frame.width as usize, frame.height as usize], &frame.pixels);
         assert_eq!(image.size, [4, 2]);
+    }
+
+    /// 驱动一帧控制条绘制，返回该帧绘制的形状与控制条占用宽度。
+    fn run_control_bar_frame(
+        ctx: &egui::Context,
+        app: &mut VideoAnnotatorApp,
+        events: Vec<egui::Event>,
+    ) -> (Vec<egui::epaint::Shape>, f32) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(800.0, 600.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let mut width = 0.0;
+        let mut out = ctx.run_pass(input, |ctx| {
+            ctx.root_ui(|ui| {
+                app.control_bar(ui);
+                width = ui.min_rect().width();
+            });
+        });
+        let shapes = out.shapes.drain(..).map(|cs| cs.shape).collect();
+        out.drop_without_applying_deltas();
+        (shapes, width)
+    }
+
+    /// 找到控制条里"吸附"按钮的文字位置（点它即可切换吸附开关）。
+    fn snap_label_pos(shapes: &[egui::epaint::Shape]) -> egui::Pos2 {
+        shapes
+            .iter()
+            .find_map(|shape| match shape {
+                egui::epaint::Shape::Text(t) if t.galley.text() == "吸附" => {
+                    Some(t.pos + t.galley.size() / 2.0)
+                }
+                _ => None,
+            })
+            .expect("控制条里没有找到\"吸附\"按钮")
+    }
+
+    /// 在指定位置点击一次（按下 + 释放两帧）。
+    fn click_at(ctx: &egui::Context, app: &mut VideoAnnotatorApp, pos: egui::Pos2) {
+        for pressed in [true, false] {
+            run_control_bar_frame(
+                ctx,
+                app,
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::default(),
+                }],
+            );
+        }
+    }
+
+    #[test]
+    fn control_bar_fits_the_minimum_window_width() {
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+        app.status = "吸附已开启（半径 10px）".to_string();
+        let (_, width) = run_control_bar_frame(&ctx, &mut app, Vec::new());
+        // 窗口最小宽度是 800px：控制条放不下时右侧的时间读数会被裁掉。
+        assert!(
+            width <= 800.0,
+            "控制条宽度 {} 超过窗口最小宽度 800px",
+            width
+        );
+    }
+
+    #[test]
+    fn snap_toggle_button_switches_snap_mode() {
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+        assert!(!app.snap_enabled, "吸附默认应为关闭");
+
+        // 第一帧：定位"吸附"按钮。
+        let (shapes, _) = run_control_bar_frame(&ctx, &mut app, Vec::new());
+        let pos = snap_label_pos(&shapes);
+
+        // 点击：应进入吸附模式。
+        click_at(&ctx, &mut app, pos);
+        assert!(app.snap_enabled, "点击\"吸附\"按钮后应进入吸附模式");
+
+        // 再点击一次：应退出吸附模式。
+        click_at(&ctx, &mut app, pos);
+        assert!(!app.snap_enabled, "再次点击\"吸附\"按钮应退出吸附模式");
+    }
+
+    #[test]
+    fn snap_state_is_pushed_into_timeline() {
+        let mut app = test_app();
+        app.snap_enabled = true;
+        app.settings.snap_distance_px = 18;
+        app.sync_snap();
+        assert!(app.timeline.is_snap_enabled(), "吸附状态没有传到时间轴");
+        assert!(
+            (app.timeline.snap_radius() - 18.0).abs() < 0.01,
+            "吸附半径没有传到时间轴：{}",
+            app.timeline.snap_radius()
+        );
     }
 }

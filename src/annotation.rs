@@ -279,7 +279,12 @@ fn parse_legacy_intervals(text: &str) -> anyhow::Result<Vec<Interval>> {
             ));
         }
         if start > end {
-            log::warn!("旧格式第 {} 个区间起点 {:.3} 大于终点 {:.3}，已交换", i + 1, start, end);
+            log::warn!(
+                "旧格式第 {} 个区间起点 {:.3} 大于终点 {:.3}，已交换",
+                i + 1,
+                start,
+                end
+            );
             std::mem::swap(&mut start, &mut end);
         }
         intervals.push(Interval { start, end });
