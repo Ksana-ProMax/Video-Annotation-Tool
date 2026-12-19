@@ -6,6 +6,8 @@ use crate::annotation::{clamp_new_range, fit_min_len, min_interval_len, Annotati
 
 /// 车道名列宽（px）。
 const NAME_COL_W: f32 = 92.0;
+/// 车道名左侧拖动柄宽度（px）：按住它可上下拖动整行。
+const GRIP_W: f32 = 16.0;
 /// 标尺行高（px）。
 const RULER_H: f32 = 30.0;
 /// 车道行高（px）。
@@ -201,6 +203,8 @@ pub struct TimelineResponse {
     pub lane_added: bool,
     /// 收到 Delete 键（同时已删除选中区间）。
     pub delete_requested: bool,
+    /// 用户拖动了车道顺序。
+    pub lane_reordered: bool,
     /// 标注内容有变化。
     pub changed: bool,
 }
@@ -241,6 +245,11 @@ enum Drag {
         edge: Edge,
         /// 是否已经真正移动过（区分单击与拖拽）。
         moved: bool,
+    },
+    /// 拖动车道名左侧的拖动柄：整行上下换位。
+    Reorder {
+        /// 被拖动车道的当前下标（每移动一次同步更新）。
+        lane: usize,
     },
 }
 
@@ -880,13 +889,20 @@ impl Timeline {
             if !row.intersects(layout.lanes) {
                 continue;
             }
+            // 拖动柄占左列最左侧的窄条，车道名输入框整体右移让位。
+            let grip = lane_grip(layout, i);
+            let text_rect = Rect::from_min_max(
+                lane_name_cell(layout, i).min + Vec2::new(GRIP_W, 0.0),
+                lane_name_cell(layout, i).max,
+            );
             let mut cell = ui.new_child(
                 egui::UiBuilder::new()
                     .id_salt(("lane_name", i))
-                    .max_rect(lane_name_cell(layout, i))
+                    .max_rect(text_rect)
                     .layout(name_cell_layout()),
             );
             cell.shrink_clip_rect(layout.lanes);
+            self.paint_grip(ui, grip, self.reorder_lane() == Some(i));
 
             // 车道名常驻为输入框：点一下就能改 class 标签，
             // 不再依赖"双击"这种没有提示、容差又只有几个像素的隐藏手势。
@@ -895,7 +911,7 @@ impl Timeline {
                 let lane = &mut annotation.lanes[i];
                 egui::TextEdit::singleline(&mut lane.name)
                     .id(cell.make_persistent_id("lane_name_edit"))
-                    .desired_width(NAME_COL_W - 8.0)
+                    .desired_width(NAME_COL_W - GRIP_W - 8.0)
                     .clip_text(true)
             };
             let r = cell.add(edit);
@@ -954,6 +970,40 @@ impl Timeline {
         }
     }
 
+    /// 当前正在拖动的车道下标（没有拖动时为 None）。
+    fn reorder_lane(&self) -> Option<usize> {
+        match self.drag {
+            Drag::Reorder { lane } => Some(lane),
+            _ => None,
+        }
+    }
+
+    /// 绘制车道名左侧的拖动柄：六个小圆点，悬停或拖动时高亮。
+    fn paint_grip(&mut self, ui: &egui::Ui, rect: Rect, active: bool) {
+        let vis = ui.visuals();
+        let hovered = ui
+            .input(|i| i.pointer.hover_pos())
+            .is_some_and(|p| rect.contains(p));
+        let dot = if active {
+            vis.selection.bg_fill
+        } else if hovered {
+            vis.strong_text_color()
+        } else {
+            vis.weak_text_color()
+        };
+        let painter = ui.painter_at(rect);
+        let center = rect.center();
+        for row in 0..3 {
+            for col in 0..2 {
+                let p = pos2(
+                    center.x - 3.0 + col as f32 * 6.0,
+                    center.y - 6.0 + row as f32 * 6.0,
+                );
+                painter.circle_filled(p, 1.3, dot);
+            }
+        }
+    }
+
     /// 处理轨道区的拖拽状态机并自绘。
     #[allow(clippy::too_many_arguments)]
     fn handle_track(
@@ -994,11 +1044,28 @@ impl Timeline {
             }
         }
 
+        // 悬停拖动柄：提示这一行可以上下拖动。
+        if let Some(p) = hover {
+            if hit_lane_grip(layout, annotation.lanes.len(), p).is_some() {
+                let icon = if self.reorder_lane().is_some() {
+                    egui::CursorIcon::Grabbing
+                } else {
+                    egui::CursorIcon::Grab
+                };
+                ui.ctx().set_cursor_icon(icon);
+            }
+        }
+
         // 按下：确定拖拽目标。
         if pressed {
             if let Some(p) = latest {
+                // 拖动柄：开始整行拖动（不打断选区）。
+                if let Some(lane) = hit_lane_grip(layout, annotation.lanes.len(), p) {
+                    self.drag = Drag::Reorder { lane };
+                    log::info!("开始拖动车道 #{}（第 {} 行）", lane, lane + 1);
+                }
                 // 车道名列：该行没有时间区域，单击即取消之前选中的时间区域。
-                if hit_lane_name_cell(layout, annotation.lanes.len(), p).is_some() {
+                else if hit_lane_name_cell(layout, annotation.lanes.len(), p).is_some() {
                     self.drag = Drag::None;
                     self.clear_selection_with_reason("车道名列");
                 } else if let Some(p) = latest.filter(|p| layout.interactive(*p)) {
@@ -1098,7 +1165,8 @@ impl Timeline {
                     lane, index, edge, ..
                 } => {
                     if let Some(p) = latest {
-                        let t = self.time_at(p.x, duration, layout);
+                        // 拖动端点同样参与吸附：拖到播放指针/节点记号附近就对齐过去。
+                        let (t, _hit) = self.time_at_snap(p.x, duration, layout, position);
                         if apply_resize(
                             annotation,
                             lane,
@@ -1112,6 +1180,35 @@ impl Timeline {
                         }
                         if let Drag::Resize { moved, .. } = &mut self.drag {
                             *moved = true;
+                        }
+                    }
+                }
+                Drag::Reorder { lane } => {
+                    if let Some(p) = latest {
+                        let target = lane_at_y(layout, annotation.lanes.len(), p.y);
+                        if target != lane {
+                            let from = lane;
+                            if let Some(new_index) = annotation.move_lane(from, target) {
+                                // 选中项与改名状态跟着车道一起挪。
+                                if let Some((sel_lane, sel_index)) = self.selection {
+                                    self.selection = Some((
+                                        remap_lane_index(sel_lane, from, new_index),
+                                        sel_index,
+                                    ));
+                                }
+                                if let Some(edit) = self.edit_lane {
+                                    self.edit_lane = Some(remap_lane_index(edit, from, new_index));
+                                }
+                                self.drag = Drag::Reorder { lane: new_index };
+                                resp.changed = true;
+                                resp.lane_reordered = true;
+                                log::info!(
+                                    "车道 #{} 拖到第 {} 行（当前共 {} 行）",
+                                    from,
+                                    new_index + 1,
+                                    annotation.lanes.len()
+                                );
+                            }
                         }
                     }
                 }
@@ -1177,7 +1274,8 @@ impl Timeline {
                 } => {
                     if moved {
                         if let Some(p) = latest {
-                            let t = self.time_at(p.x, duration, layout);
+                            let raw = self.time_at(p.x, duration, layout);
+                            let (t, hit) = self.time_at_snap(p.x, duration, layout, position);
                             if apply_resize(
                                 annotation,
                                 lane,
@@ -1187,6 +1285,14 @@ impl Timeline {
                                 min_interval_len(duration),
                             ) {
                                 resp.changed = true;
+                            }
+                            if let Some(hit) = hit {
+                                log::info!(
+                                    "区间端点吸附到 {:.3}s（原始 {:.3}s，偏差 {:.1}px）",
+                                    hit.time,
+                                    raw,
+                                    hit.dist
+                                );
                             }
                         }
                         log::info!("区间调整完成 车道#{} 区间#{}", lane, index);
@@ -1208,6 +1314,10 @@ impl Timeline {
                         }
                     }
                     log::info!("拖动播放头结束：本次发起 {} 次 seek", self.seek_count);
+                    self.drag = Drag::None;
+                }
+                Drag::Reorder { lane } => {
+                    log::info!("车道拖动结束，最终停在第 {} 行", lane + 1);
                     self.drag = Drag::None;
                 }
                 Drag::None => {}
@@ -1629,6 +1739,61 @@ fn lane_name_cell(layout: &Layout, lane: usize) -> Rect {
         layout.lanes.min + Vec2::new(0.0, lane as f32 * LANE_H - layout.scroll_y),
         Vec2::new(NAME_COL_W, LANE_H),
     )
+}
+
+/// 车道名左侧拖动柄的矩形（按纵向滚动偏移定位）。
+fn lane_grip(layout: &Layout, lane: usize) -> Rect {
+    Rect::from_min_size(
+        layout.lanes.min + Vec2::new(0.0, lane as f32 * LANE_H - layout.scroll_y),
+        Vec2::new(GRIP_W, LANE_H),
+    )
+}
+
+/// 命中车道名左侧的拖动柄，返回车道下标。
+fn hit_lane_grip(layout: &Layout, lane_count: usize, p: Pos2) -> Option<usize> {
+    if !layout.lanes.contains(p) {
+        return None;
+    }
+    let x = p.x - layout.lanes.left();
+    if x < 0.0 || x >= GRIP_W {
+        return None;
+    }
+    let local_y = p.y - layout.lanes.top() + layout.scroll_y;
+    if local_y < 0.0 {
+        return None;
+    }
+    let row = (local_y / LANE_H).floor() as usize;
+    (row < lane_count).then_some(row)
+}
+
+/// 纵坐标对应的车道行下标；超出范围时钳制到首尾。
+fn lane_at_y(layout: &Layout, lane_count: usize, y: f32) -> usize {
+    if lane_count == 0 {
+        return 0;
+    }
+    let local_y = y - layout.lanes.top() + layout.scroll_y;
+    let row = (local_y / LANE_H).floor();
+    if row < 0.0 {
+        return 0;
+    }
+    (row as usize).min(lane_count - 1)
+}
+
+/// 车道从 `from` 移到 `to` 后，旧下标对应的新下标。
+fn remap_lane_index(old: usize, from: usize, to: usize) -> usize {
+    if old == from {
+        return to;
+    }
+    if from < to {
+        // 向下移动：中间的车道整体上移一行。
+        if old > from && old <= to {
+            return old - 1;
+        }
+    } else if old >= to && old < from {
+        // 向上移动：中间的车道整体下移一行。
+        return old + 1;
+    }
+    old
 }
 
 /// 车道名单元的布局：垂直居中、水平靠左（默认的居中布局会把名字画到时间轴中间）。
@@ -2692,9 +2857,9 @@ mod tests {
 
         let (area, _) = run_frame(&ctx, &mut timeline, &mut annotation, Vec::new(), true);
         let layout = timeline.build_layout(area, &Metrics::of(1));
-        // 点击车道名列（左侧名字区域）。
+        // 点击车道名列（名字区域，避开左侧的拖动柄）。
         let cell = lane_name_cell(&layout, 0);
-        let pos = egui::pos2(cell.left() + 10.0, cell.center().y);
+        let pos = egui::pos2(cell.left() + GRIP_W + 10.0, cell.center().y);
         run_frame(
             &ctx,
             &mut timeline,
@@ -3102,6 +3267,112 @@ mod tests {
     }
 
     #[test]
+    fn dragging_interval_edge_snaps_to_playhead() {
+        let ctx = egui::Context::default();
+        let mut timeline = Timeline::new();
+        let mut annotation = Annotation::new();
+        annotation.add_lane();
+        annotation
+            .add_interval(0, 5.0, 10.0, 0.5)
+            .expect("新建区间失败");
+        timeline.set_snap(true, 10.0);
+        let (area, _) = run_frame(&ctx, &mut timeline, &mut annotation, Vec::new(), true);
+        let layout = timeline.build_layout(area, &Metrics::of(1));
+        let left = layout.track.left();
+        let width = layout.track.width();
+        let y = layout.lanes.top() + LANE_H * 0.5;
+        // 播放指针在 15s；把右边缘拖到离它 4px 处（小于 10px 半径）。
+        let x_edge = timeline.view.time_to_x(10.0, left, width);
+        let x_target = timeline.view.time_to_x(15.0, left, width) + 4.0;
+        let mut seeks: Vec<f64> = Vec::new();
+        let position = 15.0;
+
+        run_timeline_frame_at(
+            &ctx,
+            &mut timeline,
+            &mut annotation,
+            &mut seeks,
+            vec![pointer_button(egui::pos2(x_edge, y), true)],
+            position,
+        );
+        run_timeline_frame_at(
+            &ctx,
+            &mut timeline,
+            &mut annotation,
+            &mut seeks,
+            vec![egui::Event::PointerMoved(egui::pos2(x_target, y))],
+            position,
+        );
+        run_timeline_frame_at(
+            &ctx,
+            &mut timeline,
+            &mut annotation,
+            &mut seeks,
+            vec![pointer_button(egui::pos2(x_target, y), false)],
+            position,
+        );
+
+        let iv = annotation.lanes[0].intervals[0];
+        assert!(
+            (iv.end - 15.0).abs() < 0.01,
+            "右边缘没有吸附到播放指针：{iv:?}"
+        );
+    }
+
+    #[test]
+    fn dragging_interval_start_snaps_to_node_mark() {
+        let ctx = egui::Context::default();
+        let mut timeline = Timeline::new();
+        let mut annotation = Annotation::new();
+        annotation.add_lane();
+        annotation
+            .add_interval(0, 20.0, 25.0, 0.5)
+            .expect("新建区间失败");
+        timeline.add_node(10.0);
+        timeline.set_snap(true, 10.0);
+        let (area, _) = run_frame(&ctx, &mut timeline, &mut annotation, Vec::new(), true);
+        let layout = timeline.build_layout(area, &Metrics::of(1));
+        let left = layout.track.left();
+        let width = layout.track.width();
+        let y = layout.lanes.top() + LANE_H * 0.5;
+        // 把左边缘拖到节点记号（10s）附近。
+        let x_edge = timeline.view.time_to_x(20.0, left, width);
+        let x_target = timeline.view.time_to_x(10.0, left, width) - 4.0;
+        let mut seeks: Vec<f64> = Vec::new();
+
+        run_timeline_frame_at(
+            &ctx,
+            &mut timeline,
+            &mut annotation,
+            &mut seeks,
+            vec![pointer_button(egui::pos2(x_edge, y), true)],
+            0.0,
+        );
+        run_timeline_frame_at(
+            &ctx,
+            &mut timeline,
+            &mut annotation,
+            &mut seeks,
+            vec![egui::Event::PointerMoved(egui::pos2(x_target, y))],
+            0.0,
+        );
+        run_timeline_frame_at(
+            &ctx,
+            &mut timeline,
+            &mut annotation,
+            &mut seeks,
+            vec![pointer_button(egui::pos2(x_target, y), false)],
+            0.0,
+        );
+
+        let iv = annotation.lanes[0].intervals[0];
+        assert!(
+            (iv.start - 10.0).abs() < 0.01,
+            "左边缘没有吸附到节点记号：{iv:?}"
+        );
+    }
+
+    #[test]
     fn snap_off_keeps_raw_pointer_time() {
         let ctx = egui::Context::default();
         let mut timeline = Timeline::new();
@@ -3141,5 +3412,136 @@ mod tests {
             timeline.preview_range,
             raw
         );
+    }
+
+    #[test]
+    fn remap_lane_index_follows_moves() {
+        // 车道 0 向下移到 2：中间两行整体上移。
+        assert_eq!(remap_lane_index(0, 0, 2), 2);
+        assert_eq!(remap_lane_index(1, 0, 2), 0);
+        assert_eq!(remap_lane_index(2, 0, 2), 1);
+        assert_eq!(remap_lane_index(3, 0, 2), 3);
+        // 车道 2 向上移到 0：中间两行整体下移。
+        assert_eq!(remap_lane_index(2, 2, 0), 0);
+        assert_eq!(remap_lane_index(0, 2, 0), 1);
+        assert_eq!(remap_lane_index(1, 2, 0), 2);
+        assert_eq!(remap_lane_index(3, 2, 0), 3);
+    }
+
+    #[test]
+    fn lane_grip_hit_test_only_hits_left_strip() {
+        let timeline = Timeline::new();
+        let metrics = Metrics::of(3);
+        let area = Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(TEST_SCREEN_W, metrics.total_h));
+        let layout = timeline.build_layout(area, &metrics);
+        let row0 = lane_row(&layout, 0);
+        // 拖动柄在左列最左侧的窄条内。
+        assert_eq!(
+            hit_lane_grip(&layout, 3, pos2(row0.left() + 4.0, row0.center().y)),
+            Some(0)
+        );
+        // 车道名区域不是拖动柄。
+        assert_eq!(
+            hit_lane_grip(
+                &layout,
+                3,
+                pos2(row0.left() + GRIP_W + 10.0, row0.center().y)
+            ),
+            None
+        );
+        // 第二行同样命中。
+        let row1 = lane_row(&layout, 1);
+        assert_eq!(
+            hit_lane_grip(&layout, 3, pos2(row1.left() + 4.0, row1.center().y)),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn dragging_lane_grip_reorders_rows() {
+        let ctx = egui::Context::default();
+        let mut timeline = Timeline::new();
+        let mut annotation = Annotation::new();
+        for _ in 0..3 {
+            annotation.add_lane();
+        }
+        annotation.lanes[0].name = "A".to_string();
+        annotation.lanes[1].name = "B".to_string();
+        annotation.lanes[2].name = "C".to_string();
+
+        let metrics = Metrics::of(annotation.lanes.len());
+        let area = Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(TEST_SCREEN_W, metrics.total_h));
+        let layout = timeline.build_layout(area, &metrics);
+        let grip0 = lane_grip(&layout, 0);
+        let grip2 = lane_grip(&layout, 2);
+
+        // 按下第一行的拖动柄，再拖到第三行。
+        run_frame(
+            &ctx,
+            &mut timeline,
+            &mut annotation,
+            vec![pointer_button(grip0.center(), true)],
+            true,
+        );
+        let (_, resp) = run_frame(
+            &ctx,
+            &mut timeline,
+            &mut annotation,
+            vec![egui::Event::PointerMoved(grip2.center())],
+            true,
+        );
+        assert!(resp.lane_reordered, "拖动车道没有产生重排");
+        assert!(resp.changed, "重排必须算作内容变化");
+        assert_eq!(annotation.lanes[2].name, "A", "第一行应移到第三行");
+        assert_eq!(annotation.lanes[0].name, "B", "第二行应上移到第一行");
+        assert_eq!(annotation.lanes[1].name, "C", "第三行应上移到第二行");
+
+        // 松开鼠标后结束拖动。
+        run_frame(
+            &ctx,
+            &mut timeline,
+            &mut annotation,
+            vec![pointer_button(grip2.center(), false)],
+            true,
+        );
+        assert!(timeline.reorder_lane().is_none(), "松开后仍在拖动状态");
+    }
+
+    #[test]
+    fn dragging_lane_grip_keeps_selection_on_same_lane() {
+        let ctx = egui::Context::default();
+        let mut timeline = Timeline::new();
+        let mut annotation = Annotation::new();
+        for _ in 0..3 {
+            annotation.add_lane();
+        }
+        annotation.lanes[0].name = "A".to_string();
+        annotation.lanes[1].name = "B".to_string();
+        annotation.lanes[2].name = "C".to_string();
+        // 选中第二行的某个区间。
+        timeline.selection = Some((1, 0));
+
+        let metrics = Metrics::of(annotation.lanes.len());
+        let area = Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(TEST_SCREEN_W, metrics.total_h));
+        let layout = timeline.build_layout(area, &metrics);
+        let grip1 = lane_grip(&layout, 1);
+        let grip2 = lane_grip(&layout, 2);
+
+        run_frame(
+            &ctx,
+            &mut timeline,
+            &mut annotation,
+            vec![pointer_button(grip1.center(), true)],
+            true,
+        );
+        run_frame(
+            &ctx,
+            &mut timeline,
+            &mut annotation,
+            vec![egui::Event::PointerMoved(grip2.center())],
+            true,
+        );
+        // 第二行被拖到第三行，选中项应跟着走到第三行。
+        assert_eq!(timeline.selected(), Some((2, 0)));
     }
 }

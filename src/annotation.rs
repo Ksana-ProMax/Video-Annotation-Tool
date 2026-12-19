@@ -30,6 +30,26 @@ pub struct Annotation {
     pub lanes: Vec<Lane>,
 }
 
+/// 去重叠操作的统计结果。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DedupReport {
+    /// 被基准完全覆盖而删除的区间数。
+    pub removed: usize,
+    /// 被基准切成两段的区间数。
+    pub split: usize,
+    /// 被基准裁短（仍是单段）的区间数。
+    pub trimmed: usize,
+    /// 裁剪后长度过小被丢弃的片段数。
+    pub dropped: usize,
+}
+
+impl DedupReport {
+    /// 是否发生了任何改动。
+    pub fn is_noop(&self) -> bool {
+        self.removed + self.split + self.trimmed + self.dropped == 0
+    }
+}
+
 /// YAML 文档骨架（内部用，不对外暴露）。
 #[derive(Deserialize)]
 struct YamlDoc {
@@ -44,8 +64,28 @@ struct YamlDoc {
 struct YamlLane {
     #[serde(default)]
     name: Option<String>,
+    /// 车道颜色（十六进制，如 `#e41a1c`）；旧文件没有该字段时按行号推导。
+    #[serde(default)]
+    color: Option<String>,
     #[serde(default)]
     intervals: Vec<Vec<f64>>,
+}
+
+/// 颜色转为文件里的十六进制文本（如 `#e41a1c`）。
+fn color_to_hex(color: Color32) -> String {
+    format!("#{:02x}{:02x}{:02x}", color.r(), color.g(), color.b())
+}
+
+/// 解析文件里的十六进制颜色；格式非法时返回 None。
+fn color_from_hex(text: &str) -> Option<Color32> {
+    let hex = text.trim().trim_start_matches('#');
+    if hex.len() != 6 || !hex.is_ascii() {
+        return None;
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+    Some(Color32::from_rgb(r, g, b))
 }
 
 /// 区间最小长度（秒）：min(视频时长/1000, 1.0)；时长非法时取 1.0。
@@ -316,6 +356,66 @@ fn normalize_intervals(intervals: &[Interval]) -> Vec<Interval> {
     list
 }
 
+/// 合并区间集合：按起点排序后合并重叠或首尾相接的部分。
+fn merge_intervals(intervals: &[Interval]) -> Vec<Interval> {
+    let mut list: Vec<Interval> = intervals.to_vec();
+    list.sort_by(|a, b| {
+        a.start
+            .partial_cmp(&b.start)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut merged: Vec<Interval> = Vec::with_capacity(list.len());
+    for iv in list {
+        match merged.last_mut() {
+            // 与前一段相接或重叠：把终点撑到更远的那个。
+            Some(last) if iv.start <= last.end => {
+                if iv.end > last.end {
+                    last.end = iv.end;
+                }
+            }
+            _ => merged.push(iv),
+        }
+    }
+    merged
+}
+
+/// 用基准集合从区间 `x` 中挖掉重叠部分，返回剩余片段（0~2 段）。
+///
+/// 端点相接不算重叠：`[0,10]` 与 `[10,20]` 互不影响。
+fn subtract_intervals(x: Interval, base: &[Interval]) -> Vec<Interval> {
+    let mut pieces = vec![x];
+    for y in base {
+        if pieces.is_empty() {
+            break;
+        }
+        let mut next: Vec<Interval> = Vec::with_capacity(pieces.len() + 1);
+        for p in pieces {
+            if y.end <= p.start || y.start >= p.end {
+                // 不相交：整段保留。
+                next.push(p);
+                continue;
+            }
+            // 相交：保留左侧片段。
+            if p.start < y.start {
+                next.push(Interval {
+                    start: p.start,
+                    end: y.start.min(p.end),
+                });
+            }
+            // 相交：保留右侧片段。
+            if p.end > y.end {
+                next.push(Interval {
+                    start: y.end.max(p.start),
+                    end: p.end,
+                });
+            }
+        }
+        pieces = next;
+    }
+    pieces.retain(|p| p.end > p.start);
+    pieces
+}
+
 impl Annotation {
     /// 高区分度配色，按车道序号循环取用。
     const PALETTE: [(u8, u8, u8); 8] = [
@@ -354,6 +454,28 @@ impl Annotation {
             let removed = self.lanes.remove(lane);
             log::info!("删除车道 #{}：{}", lane, removed.name);
         }
+    }
+
+    /// 移动车道：把 `from` 处的车道挪到 `to` 处，其余车道依次让位；返回新下标。
+    ///
+    /// 下标非法或起止相同时不做任何事。颜色跟着车道走，换位后不变。
+    pub fn move_lane(&mut self, from: usize, to: usize) -> Option<usize> {
+        if from >= self.lanes.len() || to >= self.lanes.len() {
+            log::warn!("移动车道失败：下标越界（from={from}，to={to}）");
+            return None;
+        }
+        if from == to {
+            return None;
+        }
+        let lane = self.lanes.remove(from);
+        self.lanes.insert(to, lane);
+        log::info!(
+            "车道 #{} 移动到 #{}（当前共 {} 条）",
+            from,
+            to,
+            self.lanes.len()
+        );
+        Some(to)
     }
 
     /// 重命名车道；空名回退默认名，与其它车道重名时自动加后缀。
@@ -663,6 +785,99 @@ impl Annotation {
         true
     }
 
+    /// 从第二行起逐行去掉与前面各行基准区间的重叠，返回统计。
+    ///
+    /// 基准集合随行累积：第二行以第一行为基准，第三行以第一+二行为基准，以此类推。
+    /// 重叠部分按区间差集裁剪：基准在区间内部时切成两段，基准覆盖整个区间时删除。
+    pub fn dedup_overlaps(&mut self, min_len: f64) -> DedupReport {
+        let mut report = DedupReport::default();
+        if self.lanes.len() < 2 {
+            log::info!("去重叠跳过：车道不足 2 行");
+            return report;
+        }
+        let min_len = if min_len.is_finite() {
+            min_len.max(0.0)
+        } else {
+            0.0
+        };
+
+        // 基准集合：已处理各行区间的并集。
+        let mut baseline = merge_intervals(&self.lanes[0].intervals);
+        for lane_index in 1..self.lanes.len() {
+            let original = std::mem::take(&mut self.lanes[lane_index].intervals);
+            let mut kept: Vec<Interval> = Vec::with_capacity(original.len());
+            for iv in original {
+                let pieces = subtract_intervals(iv, &baseline);
+                match pieces.len() {
+                    0 => {
+                        report.removed += 1;
+                        log::info!(
+                            "去重叠：车道 #{} 区间 [{:.3}, {:.3}] 被基准完全覆盖，已删除",
+                            lane_index,
+                            iv.start,
+                            iv.end
+                        );
+                    }
+                    1 => {
+                        let p = pieces[0];
+                        if p.start != iv.start || p.end != iv.end {
+                            report.trimmed += 1;
+                            log::info!(
+                                "去重叠：车道 #{} 区间 [{:.3}, {:.3}] 裁短为 [{:.3}, {:.3}]",
+                                lane_index,
+                                iv.start,
+                                iv.end,
+                                p.start,
+                                p.end
+                            );
+                        }
+                    }
+                    _ => {
+                        report.split += 1;
+                        log::info!(
+                            "去重叠：车道 #{} 区间 [{:.3}, {:.3}] 被基准切开为 {} 段",
+                            lane_index,
+                            iv.start,
+                            iv.end,
+                            pieces.len()
+                        );
+                    }
+                }
+                for p in pieces {
+                    if p.end - p.start < min_len {
+                        report.dropped += 1;
+                        log::warn!(
+                            "去重叠：丢弃过短片段 [{:.3}, {:.3}]（长度 {:.3}s 小于最小 {:.3}s）",
+                            p.start,
+                            p.end,
+                            p.end - p.start,
+                            min_len
+                        );
+                        continue;
+                    }
+                    kept.push(p);
+                }
+            }
+            self.lanes[lane_index].intervals = kept.clone();
+            // 本行结果并入基准，供下一行使用。
+            baseline = merge_intervals(
+                &baseline
+                    .iter()
+                    .copied()
+                    .chain(kept.iter().copied())
+                    .collect::<Vec<_>>(),
+            );
+        }
+        log::info!(
+            "去重叠完成：删除 {} 个、切分 {} 个、裁短 {} 个、丢弃过短 {} 个",
+            report.removed,
+            report.split,
+            report.trimmed,
+            report.dropped
+        );
+        report
+    }
+
     /// 清洗过短区间：空隙允许时撑到最小长度，否则丢弃；返回被处理的区间数。
     ///
     /// 旧版本写出的标注可能含 `[1135.683, 1135.683]` 这类零长度区间，
@@ -722,6 +937,8 @@ impl Annotation {
             out.push_str("  - name: ");
             out.push_str(&yaml_scalar(&lane.name));
             out.push('\n');
+            // 颜色随车道一起保存：换位或重新打开文件后颜色都不变。
+            out.push_str(&format!("    color: \"{}\"\n", color_to_hex(lane.color)));
             if lane.intervals.is_empty() {
                 out.push_str("    intervals: []\n");
                 continue;
@@ -743,7 +960,8 @@ impl Annotation {
             doc.video,
             doc.lanes.len()
         );
-        let mut lanes: Vec<(Option<String>, Vec<Interval>)> = Vec::with_capacity(doc.lanes.len());
+        let mut lanes: Vec<(Option<String>, Option<Color32>, Vec<Interval>)> =
+            Vec::with_capacity(doc.lanes.len());
         for lane in doc.lanes {
             let mut intervals = Vec::with_capacity(lane.intervals.len());
             for (i, pair) in lane.intervals.into_iter().enumerate() {
@@ -767,7 +985,18 @@ impl Annotation {
                 }
                 intervals.push(Interval { start: s, end: e });
             }
-            lanes.push((lane.name, intervals));
+            // 颜色缺失或非法时退回按行号推导。
+            let color = match lane.color.as_deref() {
+                Some(text) => match color_from_hex(text) {
+                    Some(c) => Some(c),
+                    None => {
+                        log::warn!("车道颜色「{text}」格式非法，改用按行号推导的颜色");
+                        None
+                    }
+                },
+                None => None,
+            };
+            lanes.push((lane.name, color, intervals));
         }
         Ok(Annotation::from_lanes(lanes))
     }
@@ -779,7 +1008,7 @@ impl Annotation {
             return Err(anyhow::anyhow!("旧格式内容为空"));
         }
         let segments = split_top_level(text);
-        let mut lanes: Vec<(Option<String>, Vec<Interval>)> = Vec::new();
+        let mut lanes: Vec<(Option<String>, Option<Color32>, Vec<Interval>)> = Vec::new();
         for (i, segment) in segments.iter().enumerate().skip(1) {
             let segment = segment.trim();
             if segment.is_empty() {
@@ -797,6 +1026,8 @@ impl Annotation {
                 } else {
                     Some(name.to_string())
                 },
+                // 旧格式没有颜色信息，按行号推导。
+                None,
                 intervals,
             ));
         }
@@ -808,18 +1039,20 @@ impl Annotation {
         Ok(Annotation::from_lanes(lanes))
     }
 
-    /// 由「车道名 + 区间」构造文档：补默认名、去重、按序号取色、整理区间顺序。
-    fn from_lanes(lanes: Vec<(Option<String>, Vec<Interval>)>) -> Annotation {
+    /// 由「车道名 + 颜色 + 区间」构造文档：补默认名、去重、整理区间顺序。
+    ///
+    /// 颜色缺省时按行号推导（旧格式文件没有颜色信息）。
+    fn from_lanes(lanes: Vec<(Option<String>, Option<Color32>, Vec<Interval>)>) -> Annotation {
         let mut ann = Annotation::new();
-        for (_, intervals) in &lanes {
+        for (_, color, intervals) in &lanes {
             let index = ann.lanes.len();
             ann.lanes.push(Lane {
                 name: String::new(),
-                color: Self::lane_color(index),
+                color: color.unwrap_or_else(|| Self::lane_color(index)),
                 intervals: normalize_intervals(intervals),
             });
         }
-        for (index, (name, _)) in lanes.into_iter().enumerate() {
+        for (index, (name, _, _)) in lanes.into_iter().enumerate() {
             ann.rename_lane(index, name.as_deref().unwrap_or(""));
         }
         ann
@@ -830,7 +1063,7 @@ impl Annotation {
 mod tests {
     use super::*;
 
-    const EXPECTED_YAML: &str = "video: 视频名\nlanes:\n  - name: 标注1\n    intervals:\n      - [12.345, 20.100]\n      - [30.000, 45.500]\n  - name: 标注2\n    intervals: []\n";
+    const EXPECTED_YAML: &str = "video: 视频名\nlanes:\n  - name: 标注1\n    color: \"#e41a1c\"\n    intervals:\n      - [12.345, 20.100]\n      - [30.000, 45.500]\n  - name: 标注2\n    color: \"#377eb8\"\n    intervals: []\n";
 
     const LEGACY_TEXT: &str = "视频名，标注1：[[12.345，20.100], [30.000，45.500]]，标注2：[]";
 
@@ -1272,12 +1505,179 @@ mod tests {
     }
 
     #[test]
-    fn lane_colors_reloaded_by_index() {
+    fn lane_colors_reloaded_from_file() {
         let ann = Annotation::from_yaml(EXPECTED_YAML).expect("应当解析成功");
         let mut fresh = Annotation::new();
         fresh.add_lane();
         fresh.add_lane();
         assert_eq!(ann.lanes[0].color, fresh.lanes[0].color);
         assert_eq!(ann.lanes[1].color, fresh.lanes[1].color);
+    }
+
+    #[test]
+    fn lane_color_survives_reorder_and_reload() {
+        // 换位后颜色必须跟着车道走。
+        let mut ann = Annotation::new();
+        for _ in 0..3 {
+            ann.add_lane();
+        }
+        ann.lanes[0].name = "A".to_string();
+        ann.lanes[1].name = "B".to_string();
+        ann.lanes[2].name = "C".to_string();
+        let color_a = ann.lanes[0].color;
+        let color_b = ann.lanes[1].color;
+
+        ann.move_lane(0, 2);
+        assert_eq!(ann.lanes[2].color, color_a, "换位后颜色变了");
+        assert_eq!(ann.lanes[0].color, color_b, "换位后其它车道颜色变了");
+
+        // 存盘再读回来，颜色依旧不变。
+        let text = ann.to_yaml("视频名");
+        let reloaded = Annotation::from_yaml(&text).expect("应当解析成功");
+        assert_eq!(reloaded.lanes[2].color, color_a, "重新打开后颜色变了");
+        assert_eq!(
+            reloaded.lanes[0].color, color_b,
+            "重新打开后其它车道颜色变了"
+        );
+    }
+
+    #[test]
+    fn lane_color_falls_back_to_index_when_missing() {
+        // 旧文件没有 color 字段：按行号推导颜色。
+        let text = "video: 视频名\nlanes:\n  - name: 标注1\n    intervals: []\n  - name: 标注2\n    intervals: []\n";
+        let ann = Annotation::from_yaml(text).expect("应当解析成功");
+        let mut fresh = Annotation::new();
+        fresh.add_lane();
+        fresh.add_lane();
+        assert_eq!(ann.lanes[0].color, fresh.lanes[0].color);
+        assert_eq!(ann.lanes[1].color, fresh.lanes[1].color);
+    }
+
+    #[test]
+    fn lane_color_invalid_falls_back_to_index() {
+        let text = "video: 视频名\nlanes:\n  - name: 标注1\n    color: \"not-a-color\"\n    intervals: []\n";
+        let ann = Annotation::from_yaml(text).expect("应当解析成功");
+        let mut fresh = Annotation::new();
+        fresh.add_lane();
+        assert_eq!(ann.lanes[0].color, fresh.lanes[0].color);
+    }
+
+    /// 构造指定车道的区间列表，便于测试去重叠。
+    fn lanes_with(rows: &[&[(f64, f64)]]) -> Annotation {
+        let mut ann = Annotation::new();
+        for row in rows {
+            ann.add_lane();
+            ann.lanes.last_mut().expect("车道已创建").intervals = row
+                .iter()
+                .map(|(s, e)| Interval { start: *s, end: *e })
+                .collect();
+        }
+        ann
+    }
+
+    #[test]
+    fn dedup_trims_partial_overlap() {
+        // 基准 10~20，区间 15~30 → 裁掉前半段 15~20。
+        let mut ann = lanes_with(&[&[(10.0, 20.0)], &[(15.0, 30.0)]]);
+        let report = ann.dedup_overlaps(0.0);
+        assert_eq!(report.trimmed, 1);
+        assert_eq!(ann.lanes[1].intervals.len(), 1);
+        assert_iv(ann.lanes[1].intervals[0], 20.0, 30.0);
+
+        // 基准 10~20，区间 5~15 → 裁掉后半段 10~15。
+        let mut ann = lanes_with(&[&[(10.0, 20.0)], &[(5.0, 15.0)]]);
+        ann.dedup_overlaps(0.0);
+        assert_eq!(ann.lanes[1].intervals.len(), 1);
+        assert_iv(ann.lanes[1].intervals[0], 5.0, 10.0);
+    }
+
+    #[test]
+    fn dedup_removes_interval_inside_baseline() {
+        let mut ann = lanes_with(&[&[(10.0, 20.0)], &[(15.0, 18.0)]]);
+        let report = ann.dedup_overlaps(0.0);
+        assert_eq!(report.removed, 1);
+        assert!(ann.lanes[1].intervals.is_empty());
+    }
+
+    #[test]
+    fn dedup_splits_interval_around_baseline() {
+        let mut ann = lanes_with(&[&[(15.0, 18.0)], &[(10.0, 20.0)]]);
+        let report = ann.dedup_overlaps(0.0);
+        assert_eq!(report.split, 1);
+        assert_eq!(ann.lanes[1].intervals.len(), 2);
+        assert_iv(ann.lanes[1].intervals[0], 10.0, 15.0);
+        assert_iv(ann.lanes[1].intervals[1], 18.0, 20.0);
+    }
+
+    #[test]
+    fn dedup_baseline_accumulates_down_lanes() {
+        // 第二行 0~10 被第一行 5~15 裁成 0~5；第三行 4~6 与第二行重叠应被删除。
+        let mut ann = lanes_with(&[&[(5.0, 15.0)], &[(0.0, 10.0)], &[(4.0, 6.0)]]);
+        let report = ann.dedup_overlaps(0.0);
+        assert_eq!(ann.lanes[1].intervals.len(), 1);
+        assert_iv(ann.lanes[1].intervals[0], 0.0, 5.0);
+        assert!(ann.lanes[2].intervals.is_empty());
+        assert_eq!(report.removed, 1);
+    }
+
+    #[test]
+    fn dedup_keeps_touching_intervals() {
+        let mut ann = lanes_with(&[&[(0.0, 10.0)], &[(10.0, 20.0)]]);
+        let report = ann.dedup_overlaps(0.0);
+        assert!(report.is_noop());
+        assert_eq!(ann.lanes[1].intervals.len(), 1);
+        assert_iv(ann.lanes[1].intervals[0], 10.0, 20.0);
+    }
+
+    #[test]
+    fn dedup_drops_pieces_shorter_than_min_len() {
+        // 基准 10~20，区间 9.5~30 → 左侧碎片 9.5~10 短于最小长度被丢弃。
+        let mut ann = lanes_with(&[&[(10.0, 20.0)], &[(9.5, 30.0)]]);
+        let report = ann.dedup_overlaps(1.0);
+        assert_eq!(report.dropped, 1);
+        assert_eq!(ann.lanes[1].intervals.len(), 1);
+        assert_iv(ann.lanes[1].intervals[0], 20.0, 30.0);
+    }
+
+    #[test]
+    fn dedup_skips_single_lane() {
+        let mut ann = lanes_with(&[&[(0.0, 10.0)]]);
+        let report = ann.dedup_overlaps(0.0);
+        assert!(report.is_noop());
+        assert_eq!(ann.lanes[0].intervals.len(), 1);
+    }
+
+    #[test]
+    fn move_lane_swaps_rows() {
+        let mut ann = Annotation::new();
+        ann.add_lane();
+        ann.add_lane();
+        ann.add_lane();
+        ann.lanes[0].name = "A".to_string();
+        ann.lanes[1].name = "B".to_string();
+        ann.lanes[2].name = "C".to_string();
+
+        // 第一行拖到第三行：中间两行依次上移。
+        assert_eq!(ann.move_lane(0, 2), Some(2));
+        assert_eq!(ann.lanes[0].name, "B");
+        assert_eq!(ann.lanes[1].name, "C");
+        assert_eq!(ann.lanes[2].name, "A");
+
+        // 第三行拖回第一行。
+        assert_eq!(ann.move_lane(2, 0), Some(0));
+        assert_eq!(ann.lanes[0].name, "A");
+        assert_eq!(ann.lanes[1].name, "B");
+        assert_eq!(ann.lanes[2].name, "C");
+    }
+
+    #[test]
+    fn move_lane_rejects_invalid_index() {
+        let mut ann = Annotation::new();
+        ann.add_lane();
+        ann.add_lane();
+        assert_eq!(ann.move_lane(0, 0), None, "起止相同不应移动");
+        assert_eq!(ann.move_lane(0, 5), None, "目标越界");
+        assert_eq!(ann.move_lane(5, 0), None, "来源越界");
+        assert_eq!(ann.lanes.len(), 2);
     }
 }

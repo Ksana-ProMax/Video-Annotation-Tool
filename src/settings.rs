@@ -72,7 +72,7 @@ impl DisplayPreset {
 /// 吸附距离默认值（px）：绘制时间区域时靠近播放指针/节点记号即自动吸附。
 pub const SNAP_DISTANCE_PX_DEFAULT: u32 = 10;
 /// 吸附距离可调范围（px）。
-pub const SNAP_DISTANCE_PX_RANGE: (u32, u32) = (0, 50);
+pub const SNAP_DISTANCE_PX_RANGE: (u32, u32) = (0, 200);
 
 /// 吸附距离（px），钳制到可调范围内；0 表示关闭吸附。
 pub fn clamp_snap_distance_px(v: u32) -> u32 {

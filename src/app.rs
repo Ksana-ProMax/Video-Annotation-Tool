@@ -389,6 +389,10 @@ impl VideoAnnotatorApp {
         if response.lane_added || response.delete_requested || response.changed {
             self.dirty = true;
         }
+        if response.lane_reordered {
+            self.status = "已调整标注栏顺序".to_string();
+            log::info!("已调整标注栏顺序");
+        }
     }
 
     /// 处理全局快捷键。
@@ -592,7 +596,32 @@ impl VideoAnnotatorApp {
                     ui.close();
                 }
             });
+            ui.menu_button("编辑", |ui| {
+                if ui.button("去重叠").clicked() {
+                    self.remove_overlaps();
+                    ui.close();
+                }
+            });
         });
+    }
+
+    /// 执行「编辑 → 去重叠」：从第二行起逐行裁掉与前面各行基准重叠的时间区域。
+    fn remove_overlaps(&mut self) {
+        let min_len = min_interval_len(self.player.duration());
+        let report = self.annotation.dedup_overlaps(min_len);
+        // 区间下标与数量可能变化，原选中项已失效。
+        self.timeline.clear_selection();
+        if report.is_noop() {
+            self.status = "去重叠完成：未发现重叠区间".to_string();
+            log::info!("去重叠完成：未发现重叠区间");
+            return;
+        }
+        self.dirty = true;
+        self.status = format!(
+            "去重叠完成：删除 {} 个、切分 {} 个、裁短 {} 个、丢弃过短 {} 个",
+            report.removed, report.split, report.trimmed, report.dropped
+        );
+        log::info!("去重叠完成：{}", self.status);
     }
 
     /// 绘制视频显示区（黑底、等比缩放居中），并处理拖放打开。
